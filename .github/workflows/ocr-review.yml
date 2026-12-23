@@ -100,7 +100,7 @@ jobs:
         with:
           llm_url: https://opencode.ai/inference/go/openai/v1/chat/completions
           llm_auth_token: ${{ steps.opencode-auth.outputs.token }}
-          llm_model: deepseek-v4.1-flash
+          llm_model: qwen3.8-flash
           llm_use_anthropic: 'false'
           llm_protocol: openai
           llm_extra_headers: 'x-opencode-session={ocr_session_key}'
