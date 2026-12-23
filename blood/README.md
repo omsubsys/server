@@ -1,6 +1,6 @@
 # Blood guest control
 
-The first [Blood rewrite issue](https://linear.app/dokotd/issue/OML-24) implements the v1 `hello` and `snapshot` responses. `omsubsys-server-blood connect` uses the SSH login's local `DISPLAY` and `XAUTHORITY`. It advertises `snapshot` and keeps handles stable within one connection. Each connection starts a fresh generation. The Rust server still provides the per-user daemon and bridge operations.
+The first [Blood rewrite issue](https://linear.app/omsubsys/issue/OMS-41) implements the v1 `hello` and `snapshot` responses. `omsubsys-server-blood connect` uses the SSH login's local `DISPLAY` and `XAUTHORITY`. It advertises `snapshot` and keeps handles stable within one connection. Each connection starts a fresh generation. The Rust server still provides the per-user daemon and bridge operations.
 
 From this directory, build and test with Docker. Use `linux/amd64` for x86-64.
 
