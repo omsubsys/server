@@ -1,0 +1,446 @@
+namespace guest_control.x11
+
+priv const COOKIE_NAME: str = "MIT-MAGIC-COOKIE-1"
+priv const MAX_WINDOWS: u64 = 4096
+priv const TITLE_BYTES: u64 = 512
+priv const MAX_REPLY_WORDS: u64 = 65535 // QueryTree has a 16-bit child count.
+priv const ATOM_STRING: u32 = 31
+priv const ATOM_WINDOW: u32 = 33
+priv const ATOM_WM_NAME: u32 = 39
+
+@derive(Copy)
+pub struct Unavailable {}
+
+pub struct Window {
+    pub id: u32
+    pub width: u32
+    pub height: u32
+    pub title: str
+    pub destroyed: bool
+}
+
+pub linear struct Desktop {
+    priv socket: std.os.Fd
+    priv sequence: u16
+    priv root: u32
+    priv clients: u32
+    priv title: u32
+    priv utf8: u32
+    priv destroyed: Vec<u32>
+}
+
+@derive(Copy)
+priv struct Display {
+    number: u32
+    screen: u32
+}
+
+priv fn parse_number(value: str) -> Option<u32> {
+    if value.is_empty() {
+        return .None
+    }
+    let number: u64 = 0
+    for i in 0..value.len() {
+        let digit = value.byte(i)
+        if digit < '0' || digit > '9' {
+            return .None
+        }
+        number = number * 10 + (digit - '0').to_u64()
+        if number > 2147483647 {
+            return .None
+        }
+    }
+    .Some(number.to_u32())
+}
+
+priv fn parse_display(value: str) -> Option<Display> {
+    if !value.starts_with(":") {
+        return .None
+    }
+    let address = value[1..value.len()].clone()
+    let parts = address.split(".")
+    if parts.len() > 2 {
+        return .None
+    }
+    let .Some(number) = parse_number(parts[0]) else { return .None }
+    let screen = if parts.len() == 2 {
+        let .Some(parsed) = parse_number(parts[1]) else { return .None }
+        parsed
+    } else { 0 }
+    .Some(Display { number, screen })
+}
+
+priv fn authority_cookie(bytes: [u8], host: [u8], display: [u8]) -> Option<std.bytes.Bytes> {
+    // Xauthority records store a big-endian family and four length-prefixed fields.
+    let reader = std.bytes.Reader.new(bytes)
+    let cookie_name = std.bytes.of_str(COOKIE_NAME)
+    while !reader.is_empty() {
+        let .Some(family) = reader.u16_be() else { return .None }
+        let .Some(address_len) = reader.u16_be() else { return .None }
+        let .Some(address) = reader.take(address_len.to_u64()) else { return .None }
+        let local = family == 256 && address == host // FamilyLocal
+        let .Some(display_len) = reader.u16_be() else { return .None }
+        let .Some(number) = reader.take(display_len.to_u64()) else { return .None }
+        let same_display = number.is_empty() || number == display
+        let .Some(name_len) = reader.u16_be() else { return .None }
+        let .Some(name) = reader.take(name_len.to_u64()) else { return .None }
+        let is_cookie = name == cookie_name.view_of()
+        let .Some(data_len) = reader.u16_be() else { return .None }
+        let .Some(data) = reader.take(data_len.to_u64()) else { return .None }
+        if (local || family == 65535) && same_display && is_cookie && data.len() == 16 {
+            let cookie = std.bytes.Bytes.with_capacity(16)
+            cookie.push_bytes(data)
+            return .Some(move cookie)
+        }
+    }
+    .None
+}
+
+priv fn read_cookie(number: str) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs }
+    fails { Unavailable, std.sys.IoError } {
+    let path = if std.sys.Env.var("XAUTHORITY") is .Some(value) {
+        value
+    } else {
+        let .Some(home) = std.sys.Env.var("HOME") else { fail Unavailable {} }
+        std.path.join(home, ".Xauthority")
+    }
+    let host = if std.sys.Env.var("XAUTHLOCALHOSTNAME") is .Some(value) {
+        value
+    } else { std.sys.Env.hostname()? }
+    let bytes = std.sys.Fs.read(path)?
+    let .Some(cookie) = authority_cookie(bytes, host, number) else { fail Unavailable {} }
+    move cookie
+}
+
+priv fn pad4(length: u64) -> u64 {
+    (4 - (length % 4)) % 4
+}
+
+priv fn push_padding(mut bytes: std.bytes.Bytes, length: u64) {
+    for _ in 0..pad4(length) {
+        bytes.push_byte(0)
+    }
+}
+
+priv fn read_to(socket: std.os.Fd, mut bytes: std.bytes.Bytes, length: u64)
+    needs { std.sys.Net } fails { Unavailable, std.sys.IoError } {
+    while bytes.len() < length {
+        if std.sys.Net.recv_upto(socket, mut bytes, length - bytes.len())? == 0 {
+            fail Unavailable {}
+        }
+    }
+}
+
+priv fn setup_root(body: [u8], screen: u32) -> u32 fails { Unavailable } {
+    if body.len() < 32 || screen >= body[20].to_u32() {
+        fail Unavailable {}
+    }
+    let vendor_len = std.bytes.load_u16_le(body, 16).to_u64()
+    let offset = 32 + vendor_len + pad4(vendor_len) + body[21].to_u64() * 8
+    for index in 0..=screen.to_u64() {
+        if offset + 40 > body.len() {
+            fail Unavailable {}
+        }
+        if index == screen.to_u64() {
+            return std.bytes.load_u32_le(body, offset)
+        }
+        let depths = body[offset + 39].to_u64()
+        offset += 40
+        for _ in 0..depths {
+            if offset + 8 > body.len() {
+                fail Unavailable {}
+            }
+            let visuals = std.bytes.load_u16_le(body, offset + 2).to_u64()
+            offset += 8 + visuals * 24
+        }
+    }
+    fail Unavailable {}
+}
+
+priv fn setup(socket: std.os.Fd, screen: u32, cookie: [u8]) -> u32
+    needs { std.sys.Net } fails { Unavailable, std.sys.IoError } {
+    let request = std.bytes.Bytes.new()
+    request.push_byte('l')
+    request.push_byte(0)
+    request.push_u16_le(11)
+    request.push_u16_le(0)
+    request.push_u16_le(COOKIE_NAME.len().to_u16())
+    request.push_u16_le(cookie.len().to_u16())
+    request.push_u16_le(0)
+    request.push_str(COOKIE_NAME)
+    push_padding(mut request, COOKIE_NAME.len())
+    request.push_bytes(cookie)
+    push_padding(mut request, cookie.len())
+    std.sys.Net.send(socket, request.view_of())?
+
+    let reply = std.bytes.Bytes.new()
+    read_to(socket, mut reply, 8)?
+    let prefix = reply.view_of()
+    if prefix[0] != 1 || std.bytes.load_u16_le(prefix, 2) != 11 {
+        fail Unavailable {}
+    }
+    let length = 8 + std.bytes.load_u16_le(prefix, 6).to_u64() * 4
+    read_to(socket, mut reply, length)?
+    setup_root(reply.view_of()[8..length], screen)?
+}
+
+priv fn request(opcode: u8, words: u16) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(words.to_u64() * 4)
+    bytes.push_byte(opcode)
+    bytes.push_byte(0)
+    bytes.push_u16_le(words)
+    move bytes
+}
+
+priv fn resource_request(opcode: u8, id: u32) -> std.bytes.Bytes {
+    let bytes = request(opcode, 2)
+    bytes.push_u32_le(id)
+    move bytes
+}
+
+priv fn send_request(mut desktop: Desktop, request: [u8]) -> u16
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(desktop.socket, request)?
+    desktop.sequence = ((desktop.sequence.to_u32() + 1) % 65536).to_u16()
+    desktop.sequence
+}
+
+priv fn exchange(mut desktop: Desktop, request: [u8], checked: Option<u16>) -> Option<std.bytes.Bytes>
+    needs { std.sys.Net } fails { Unavailable, std.sys.IoError } {
+    let expected = send_request(mut desktop, request)?
+    let window_gone = false
+    let packet = std.bytes.Bytes.with_capacity(44)
+    while true {
+        packet.clear()
+        read_to(desktop.socket, mut packet, 32)?
+        let header = packet.view_of()
+        let kind = header[0] & 127
+        let sequence = std.bytes.load_u16_le(header, 2)
+        if kind == 0 {
+            // BadWindow and BadDrawable are expected if a client closes mid-snapshot.
+            if header[1] != 3 && header[1] != 9 {
+                fail Unavailable {}
+            }
+            if sequence == expected {
+                return .None
+            }
+            let .Some(checked_sequence) = checked else { fail Unavailable {} }
+            if checked_sequence != sequence {
+                fail Unavailable {}
+            }
+            window_gone = true
+        }
+        // Only real DestroyNotify events can retire previously issued handles.
+        if header[0] == 17 {
+            desktop.destroyed.push(std.bytes.load_u32_le(header, 8))
+        }
+        if kind == 1 || kind == 35 { // Replies and GenericEvents can exceed 32 bytes.
+            let words = std.bytes.load_u32_le(header, 4).to_u64()
+            if words > MAX_REPLY_WORDS {
+                fail Unavailable {}
+            }
+            read_to(desktop.socket, mut packet, 32 + words * 4)?
+        }
+        if kind == 1 {
+            if sequence != expected {
+                fail Unavailable {}
+            }
+            if window_gone {
+                return .None
+            }
+            return .Some(move packet)
+        }
+    }
+    fail Unavailable {}
+}
+
+priv fn intern(mut desktop: Desktop, name: str) -> u32
+    needs { std.sys.Net } fails { Unavailable, std.sys.IoError } {
+    let bytes = request(16, (2 + (name.len() + pad4(name.len())) / 4).to_u16())
+    bytes.push_u16_le(name.len().to_u16())
+    bytes.push_u16_le(0)
+    bytes.push_str(name)
+    push_padding(mut bytes, name.len())
+    let .Some(reply) = exchange(mut desktop, bytes.view_of(), .None)? else { fail Unavailable {} }
+    let atom = std.bytes.load_u32_le(reply.view_of(), 8)
+    if atom == 0 {
+        fail Unavailable {}
+    }
+    atom
+}
+
+pub fn open() -> Desktop needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net }
+    fails { Unavailable, std.sys.IoError } {
+    let .Some(value) = std.sys.Env.var("DISPLAY") else { fail Unavailable {} }
+    let .Some(display) = parse_display(value) else { fail Unavailable {} }
+    let number = std.text.show(display.number)
+    let cookie = read_cookie(number)?
+    let socket = std.sys.Unix.connect("/tmp/.X11-unix/X$number")?
+    let root = setup(socket, display.screen, cookie.view_of()) catch {
+        Unavailable { .. } => {
+            std.sys.Net.close_quiet(move socket)
+            fail Unavailable {}
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move socket)
+            fail Unavailable {}
+        }
+    }
+    let desktop = Desktop {
+        socket: move socket
+        sequence: 0
+        root
+        clients: 0
+        title: 0
+        utf8: 0
+        destroyed: []
+    }
+    errdefer { close(move desktop) }
+    desktop.clients = intern(mut desktop, "_NET_CLIENT_LIST")?
+    desktop.title = intern(mut desktop, "_NET_WM_NAME")?
+    desktop.utf8 = intern(mut desktop, "UTF8_STRING")?
+    move desktop
+}
+
+pub fn close(move desktop: Desktop) needs { std.sys.Net } {
+    let Desktop { socket, .. } = move desktop
+    std.sys.Net.close_quiet(move socket)
+}
+
+priv fn property(mut desktop: Desktop, id: u32, atom: u32, kind: u32, words: u32)
+    -> Option<std.bytes.Bytes> needs { std.sys.Net } fails { Unavailable, std.sys.IoError } {
+    let bytes = request(20, 6)
+    bytes.push_u32_le(id)
+    bytes.push_u32_le(atom)
+    bytes.push_u32_le(kind)
+    bytes.push_u32_le(0) // Offset in 32-bit units.
+    bytes.push_u32_le(words)
+    exchange(mut desktop, bytes.view_of(), .None)?
+}
+
+priv fn window_ids(mut desktop: Desktop) -> Vec<u32>
+    needs { std.sys.Net } fails { Unavailable, std.sys.IoError } {
+    let root = desktop.root
+    let clients = desktop.clients
+    let .Some(reply) = property(mut desktop, root, clients, ATOM_WINDOW, MAX_WINDOWS.to_u32())?
+        else { fail Unavailable {} }
+    let fields = reply.view_of()
+    if std.bytes.load_u32_le(fields, 12) != 0 {
+        fail Unavailable {}
+    }
+    let ids = Vec.new<u32>()
+    if fields[1] == 32 && std.bytes.load_u32_le(fields, 8) == ATOM_WINDOW {
+        let count = std.bytes.load_u32_le(fields, 16).to_u64()
+        if count > MAX_WINDOWS || fields.len() != 32 + count * 4 {
+            fail Unavailable {}
+        }
+        for index in 0..count {
+            ids.push(std.bytes.load_u32_le(fields, 32 + index * 4))
+        }
+    } else {
+        let query = resource_request(15, root)
+        let .Some(tree) = exchange(mut desktop, query.view_of(), .None)? else { fail Unavailable {} }
+        let children = tree.view_of()
+        let count = std.bytes.load_u16_le(children, 16).to_u64()
+        if count > MAX_WINDOWS || children.len() != 32 + count * 4 {
+            fail Unavailable {}
+        }
+        for index in 0..count {
+            ids.push(std.bytes.load_u32_le(children, 32 + index * 4))
+        }
+    }
+    ids.sort()
+    move ids
+}
+
+priv fn window_title(reply: std.bytes.Bytes, kind: u32) -> str fails { Unavailable } {
+    let bytes = reply.view_of()
+    if bytes[1] != 8 || std.bytes.load_u32_le(bytes, 8) != kind {
+        return ""
+    }
+    let length = std.bytes.load_u32_le(bytes, 16).to_u64()
+    if length > TITLE_BYTES || bytes.len() != 32 + length + pad4(length) {
+        fail Unavailable {}
+    }
+    std.text.from_utf8_lossy(bytes[32..32 + length])
+}
+
+priv fn read_window(mut desktop: Desktop, id: u32) -> Option<Window>
+    needs { std.sys.Net } fails { Unavailable, std.sys.IoError } {
+    let query = resource_request(3, id)
+    let .Some(reply) = exchange(mut desktop, query.view_of(), .None)? else { return .None }
+    let attributes = reply.view_of()
+    if attributes.len() != 44 {
+        fail Unavailable {}
+    }
+    // Class InputOutput, map state Viewable, and no override-redirect.
+    if std.bytes.load_u16_le(attributes, 12) != 1 || attributes[26] != 2 || attributes[27] != 0 {
+        return .None
+    }
+
+    let select = request(2, 4)
+    select.push_u32_le(id)
+    select.push_u32_le(1 << 11) // CWEventMask
+    select.push_u32_le(1 << 17) // StructureNotifyMask
+    let sequence = send_request(mut desktop, select.view_of())?
+    let geometry = resource_request(14, id)
+    let .Some(dimensions) = exchange(mut desktop, geometry.view_of(), .Some(sequence))? else { return .None }
+
+    let name = desktop.title
+    let utf8 = desktop.utf8
+    let .Some(title) = property(mut desktop, id, name, utf8, (TITLE_BYTES / 4).to_u32())? else {
+        return .None
+    }
+    let text = if std.bytes.load_u32_le(title.view_of(), 8) == 0 {
+        let .Some(legacy) = property(mut desktop, id, ATOM_WM_NAME, ATOM_STRING, (TITLE_BYTES / 4).to_u32())?
+            else { return .None }
+        window_title(legacy, ATOM_STRING)?
+    } else {
+        window_title(title, utf8)?
+    }
+    .Some(Window {
+        id
+        width: std.bytes.load_u16_le(dimensions.view_of(), 16).to_u32()
+        height: std.bytes.load_u16_le(dimensions.view_of(), 18).to_u32()
+        title: move text
+        destroyed: false
+    })
+}
+
+pub fn snapshot(mut desktop: Desktop) -> Vec<Window>
+    needs { std.sys.Net } fails { Unavailable, std.sys.IoError } {
+    desktop.destroyed.clear()
+    let ids = window_ids(mut desktop)?
+    let windows = Vec.with_capacity<Window>(ids.len())
+    for index in 0..ids.len() {
+        let id = ids[index]
+        if id == desktop.root || (index > 0 && id == ids[index - 1]) {
+            continue
+        }
+        if read_window(mut desktop, id)? is .Some(window) {
+            windows.push(move window)
+        }
+    }
+    // A final reply orders destroy notifications against the collected window attributes.
+    let fence = request(43, 1) // GetInputFocus
+    let .Some(_) = exchange(mut desktop, fence.view_of(), .None)? else { fail Unavailable {} }
+    desktop.destroyed.sort()
+    let event: u64 = 0
+    for window in mut windows {
+        while event < desktop.destroyed.len() && desktop.destroyed[event] < window.id {
+            event += 1
+        }
+        window.destroyed = event < desktop.destroyed.len() && desktop.destroyed[event] == window.id
+    }
+    move windows
+}
+
+test "local display requires a local X11 address" {
+    assert parse_display(":0") is .Some(Display { number: 0, screen: 0 })
+    assert parse_display(":99.1") is .Some(Display { number: 99, screen: 1 })
+    assert parse_display(":").is_none()
+    assert parse_display(":99.").is_none()
+    assert parse_display(":99.0.0").is_none()
+    assert parse_display("localhost:99").is_none()
+    assert parse_display(":2147483648").is_none()
+}

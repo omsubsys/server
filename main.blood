@@ -1,0 +1,247 @@
+namespace guest_control
+
+priv const MAX_REQUEST: u64 = 8192
+
+@derive(std.Json)
+priv struct Fault {
+    code: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct ErrorResponse {
+    error: Fault
+}
+
+@derive(std.Json)
+priv struct Hello {
+    version: u32
+    generation: str
+    adapter: str
+    capabilities: Vec<str>
+}
+
+@derive(std.Json)
+priv struct HelloResponse {
+    ok: Hello
+}
+
+@derive(std.Json)
+priv struct Window {
+    handle: str
+    title: str
+    width: u32
+    height: u32
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    windows: Vec<Window>
+}
+
+@derive(std.Json)
+priv struct SnapshotResponse {
+    ok: Snapshot
+}
+
+@derive(Copy)
+priv enum Request {
+    Hello(u32)
+    Snapshot
+    Unsupported
+}
+
+@derive(Copy)
+priv struct Handle {
+    id: u32
+    number: u64
+}
+
+priv linear struct Session {
+    desktop: Option<guest_control.x11.Desktop>
+    generation: str
+    handles: Vec<Handle>
+    next_handle: u64
+}
+
+priv fn fault(code: str, message: str) -> str {
+    std.json.encode(ErrorResponse { error: Fault { code: code.clone(), message: message.clone() } })
+}
+
+priv fn display_fault() -> str {
+    fault("display_unavailable", "Cannot query the authenticated X11 display")
+}
+
+priv fn parse_request(line: [u8]) -> Option<Request> fails { std.json.Bad, std.Malformed } {
+    std.bytes.validate_utf8(line)?
+    // next_doc checks the whole value before looking up individual fields.
+    let input = std.json.Cursor.new(line)
+    let .Some(request) = input.next_doc()? else { return .None }
+    let parsed: Option<Request> = match request.field("op")?.as_str()? {
+        "hello" => {
+            let version = request.field("version")?.as_u64()?
+            if version > 4294967295 {
+                return .None
+            }
+            .Some(.Hello(version.to_u32()))
+        }
+        "snapshot" => .Some(.Snapshot)
+        _ => .Some(.Unsupported)
+    }
+    if input.at_end() { parsed } else { .None }
+}
+
+priv fn save_desktop(mut session: Session, move desktop: guest_control.x11.Desktop) needs { std.sys.Net } {
+    let previous = std.mem.replace(mut session.desktop, .Some(move desktop))
+    if (move previous) is .Some(opened) {
+        guest_control.x11.close(move opened)
+    }
+}
+
+priv fn close(move session: Session) needs { std.sys.Net } {
+    let Session { desktop, .. } = move session
+    if (move desktop) is .Some(opened) {
+        guest_control.x11.close(move opened)
+    }
+}
+
+priv fn snapshot(mut session: Session) -> Snapshot
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net }
+    fails { guest_control.x11.Unavailable, std.sys.IoError } {
+    let previous = std.mem.replace(mut session.desktop, .None)
+    let desktop = match move previous {
+        .Some(opened) => move opened
+        .None => guest_control.x11.open()?
+    }
+    errdefer { guest_control.x11.close(move desktop) }
+    let current = guest_control.x11.snapshot(mut desktop)?
+    save_desktop(mut session, move desktop)
+    let windows = Vec.with_capacity<Window>(current.len())
+    let handles = Vec.with_capacity<Handle>(current.len())
+    let previous_index: u64 = 0
+    for window in current {
+        let id = window.id
+        while previous_index < session.handles.len() && session.handles[previous_index].id < id {
+            previous_index += 1
+        }
+        let same_window = previous_index < session.handles.len() && session.handles[previous_index].id == id
+        let number = if !window.destroyed && same_window {
+            session.handles[previous_index].number
+        } else {
+            session.next_handle += 1
+            session.next_handle
+        }
+        let generation = session.generation
+        handles.push(Handle { id, number })
+        windows.push(Window {
+            handle: "$generation-$number"
+            title: window.title.clone()
+            width: window.width
+            height: window.height
+        })
+    }
+    session.handles = move handles
+    Snapshot { windows: move windows }
+}
+
+priv fn respond(mut session: Session, mut negotiated: bool, line: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let .Some(request) = (parse_request(line) ?? .None) else {
+        return fault("bad_request", "Invalid request JSON or fields")
+    }
+    if request is .Hello(version) {
+        if negotiated {
+            return fault("bad_request", "Already negotiated")
+        }
+        if version != 1 {
+            return fault("incompatible_version", "Server requires protocol version 1")
+        }
+        let desktop = guest_control.x11.open() catch {
+            guest_control.x11.Unavailable { .. } => return display_fault()
+            std.sys.IoError { .. } => return display_fault()
+        }
+        save_desktop(mut session, move desktop)
+        negotiated = true
+        return std.json.encode(HelloResponse { ok: Hello {
+            version: 1
+            generation: session.generation.clone()
+            adapter: "x11-bridge"
+            capabilities: ["snapshot"]
+        } })
+    }
+    if !negotiated {
+        return fault("handshake_required", "Send hello first")
+    }
+    if request is .Snapshot {
+        let current = snapshot(mut session) catch {
+            guest_control.x11.Unavailable { .. } => {
+                session.handles.clear()
+                return display_fault()
+            }
+            std.sys.IoError { .. } => {
+                session.handles.clear()
+                return display_fault()
+            }
+        }
+        return std.json.encode(SnapshotResponse { ok: move current })
+    }
+    fault("unsupported", "Unknown control operation")
+}
+
+priv fn send(response: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$response\n")?
+}
+
+priv fn connect(generation: str) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let session = Session {
+        desktop: .None
+        generation: generation.clone()
+        handles: []
+        next_handle: 0
+    }
+    defer { close(move session) }
+    let negotiated = false
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for byte in chunk.view_of() {
+            if line.len() == MAX_REQUEST {
+                send(fault("bad_request", "Expected a newline-terminated request of at most 8192 bytes"))?
+                return
+            }
+            line.push_byte(byte)
+            if byte == '\n' {
+                send(respond(mut session, mut negotiated, line.view_of()))?
+                line.clear()
+            }
+        }
+        chunk.clear()
+    }
+    if !line.is_empty() {
+        send(fault("bad_request", "Expected a newline-terminated request of at most 8192 bytes"))?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 || args[0] != "connect" {
+            std.sys.Stdio.eprintln("Usage: omsubsys-server-blood connect")
+            return 2
+        }
+        try {
+            let random = std.sys.Random.bytes(16)?
+            connect(std.enc.hex_str(random.view_of()))?
+        } catch {
+            std.os.Errno { .. } => return 1
+            std.sys.IoError { .. } => return 1
+        }
+        0
+    }
+}
+
+test "only complete JSON requests are accepted" {
+    let hello = (parse_request("{\"op\":\"hello\",\"version\":1}") ?? .None)
+    assert hello is .Some(.Hello(1))
+    let bad = (parse_request("{\"op\":\"snapshot\"} {}") ?? .None)
+    assert bad.is_none()
+}
