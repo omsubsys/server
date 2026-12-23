@@ -1,7 +1,7 @@
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    binutils ca-certificates clang-16 curl gcc libxcb1-dev libxau-dev libxdmcp-dev \
+    binutils ca-certificates clang-16 curl gcc \
     openssh-client openssh-server python3 xauth xfonts-base xterm xvfb \
     && rm -rf /var/lib/apt/lists/*
 
@@ -25,7 +25,7 @@ RUN case "$TARGETARCH" in \
 
 ENV PATH=/opt/blood:$PATH BLOOD_CC=/work/tests/clang-static BLOOD_CPU=generic
 WORKDIR /work
-COPY main.blood package.blood x11.c ./
+COPY main.blood package.blood x11.blood ./
 COPY tests/clang-static tests/guest-ssh.py ./tests/
 RUN blood_run() { \
         if [ "$BLOOD_USE_QEMU" = 1 ]; then qemu-x86_64 -cpu max /opt/blood/blood "$@"; \

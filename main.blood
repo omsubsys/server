@@ -1,12 +1,5 @@
 namespace guest_control
 
-extern service X11 {
-    fn open(display: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "guest_x11_open"
-    fn close(desktop: std.ffi.Ptr<u8>) = "guest_x11_close"
-    fn refresh(desktop: std.ffi.Ptr<u8>) -> i32 = "guest_x11_refresh"
-    fn window(desktop: std.ffi.Ptr<u8>, index: u32, mut fields: [u32], mut title: [u8]) -> i32 = "guest_x11_window"
-}
-
 priv const MAX_REQUEST: u64 = 8192
 
 @derive(std.Json)
@@ -59,16 +52,13 @@ priv enum Request {
 }
 
 @derive(Copy)
-priv struct DisplayUnavailable {}
-
-@derive(Copy)
 priv struct Handle {
     id: u32
     number: u64
 }
 
-priv struct Session {
-    desktop: std.ffi.Ptr<u8>
+priv linear struct Session {
+    desktop: Option<guest_control.x11.Desktop>
     generation: str
     handles: Vec<Handle>
     next_handle: u64
@@ -101,76 +91,41 @@ priv fn parse_request(line: [u8]) -> Option<Request> fails { std.json.Bad, std.M
     if input.at_end() { parsed } else { .None }
 }
 
-priv fn local_display(display: str) -> bool {
-    if !display.starts_with(":") {
-        return false
+priv fn save_desktop(mut session: Session, move desktop: guest_control.x11.Desktop) needs { std.sys.Net } {
+    let previous = std.mem.replace(mut session.desktop, .Some(move desktop))
+    if (move previous) is .Some(opened) {
+        guest_control.x11.close(move opened)
     }
-    let address = display[1..display.len()].clone()
-    let parts = address.split(".")
-    if parts.len() > 2 {
-        return false
-    }
-    for part in parts {
-        if part.is_empty() {
-            return false
-        }
-        for i in 0..part.len() {
-            if part.byte(i) < '0' || part.byte(i) > '9' {
-                return false
-            }
-        }
-    }
-    true
 }
 
-priv fn open_display() -> std.ffi.Ptr<u8> needs { X11, std.sys.Env } fails { DisplayUnavailable } {
-    let .Some(display) = std.sys.Env.var("DISPLAY") else { fail DisplayUnavailable {} }
-    if !local_display(display) {
-        fail DisplayUnavailable {}
+priv fn close(move session: Session) needs { std.sys.Net } {
+    let Session { desktop, .. } = move session
+    if (move desktop) is .Some(opened) {
+        guest_control.x11.close(move opened)
     }
-    let opened = provide { std.mem.Arena } {
-        let address = std.ffi.CStr.from_str(display) catch {
-            std.Malformed { .. } => fail DisplayUnavailable {}
-        }
-        X11.open(address)
-    }
-    let .Some(desktop) = opened else { fail DisplayUnavailable {} }
-    desktop
 }
 
-priv fn invalidate(mut session: Session) needs { X11 } {
-    if !session.desktop.is_null() {
-        X11.close(session.desktop)
-        session.desktop = std.ffi.Ptr.null()
+priv fn snapshot(mut session: Session) -> Snapshot
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net }
+    fails { guest_control.x11.Unavailable, std.sys.IoError } {
+    let previous = std.mem.replace(mut session.desktop, .None)
+    let desktop = match move previous {
+        .Some(opened) => move opened
+        .None => guest_control.x11.open()?
     }
-    session.handles.clear()
-}
-
-priv fn snapshot(mut session: Session) -> Snapshot needs { X11, std.sys.Env } fails { DisplayUnavailable } {
-    if session.desktop.is_null() {
-        session.desktop = open_display()?
-    }
-    let count = X11.refresh(session.desktop)
-    if count < 0 {
-        fail DisplayUnavailable {}
-    }
-
-    let windows = Vec.with_capacity<Window>(count.to_u64())
-    let handles = Vec.with_capacity<Handle>(count.to_u64())
+    errdefer { guest_control.x11.close(move desktop) }
+    let current = guest_control.x11.snapshot(mut desktop)?
+    save_desktop(mut session, move desktop)
+    let windows = Vec.with_capacity<Window>(current.len())
+    let handles = Vec.with_capacity<Handle>(current.len())
     let previous_index: u64 = 0
-    let fields: [u32; 4] = [0; 4]
-    let title: [u8; 512] = [0; 512]
-    for index in 0..count.to_u64() {
-        let title_len = X11.window(session.desktop, index.to_u32(), mut fields, mut title)
-        if title_len < 0 {
-            fail DisplayUnavailable {}
-        }
-        let id = fields[0]
+    for window in current {
+        let id = window.id
         while previous_index < session.handles.len() && session.handles[previous_index].id < id {
             previous_index += 1
         }
         let same_window = previous_index < session.handles.len() && session.handles[previous_index].id == id
-        let number = if fields[3] == 0 && same_window {
+        let number = if !window.destroyed && same_window {
             session.handles[previous_index].number
         } else {
             session.next_handle += 1
@@ -180,16 +135,16 @@ priv fn snapshot(mut session: Session) -> Snapshot needs { X11, std.sys.Env } fa
         handles.push(Handle { id, number })
         windows.push(Window {
             handle: "$generation-$number"
-            title: std.text.from_utf8_lossy(title[0..title_len.to_u64()])
-            width: fields[1]
-            height: fields[2]
+            title: window.title.clone()
+            width: window.width
+            height: window.height
         })
     }
     session.handles = move handles
     Snapshot { windows: move windows }
 }
 
-priv fn respond(mut session: Session, mut negotiated: bool, line: [u8]) -> str needs { X11, std.sys.Env } {
+priv fn respond(mut session: Session, mut negotiated: bool, line: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
     let .Some(request) = (parse_request(line) ?? .None) else {
         return fault("bad_request", "Invalid request JSON or fields")
     }
@@ -200,9 +155,11 @@ priv fn respond(mut session: Session, mut negotiated: bool, line: [u8]) -> str n
         if version != 1 {
             return fault("incompatible_version", "Server requires protocol version 1")
         }
-        session.desktop = open_display() catch {
-            DisplayUnavailable { .. } => return display_fault()
+        let desktop = guest_control.x11.open() catch {
+            guest_control.x11.Unavailable { .. } => return display_fault()
+            std.sys.IoError { .. } => return display_fault()
         }
+        save_desktop(mut session, move desktop)
         negotiated = true
         return std.json.encode(HelloResponse { ok: Hello {
             version: 1
@@ -216,8 +173,12 @@ priv fn respond(mut session: Session, mut negotiated: bool, line: [u8]) -> str n
     }
     if request is .Snapshot {
         let current = snapshot(mut session) catch {
-            DisplayUnavailable { .. } => {
-                invalidate(mut session)
+            guest_control.x11.Unavailable { .. } => {
+                session.handles.clear()
+                return display_fault()
+            }
+            std.sys.IoError { .. } => {
+                session.handles.clear()
                 return display_fault()
             }
         }
@@ -230,14 +191,14 @@ priv fn send(response: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("$response\n")?
 }
 
-priv fn connect(generation: str) needs { X11, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn connect(generation: str) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
     let session = Session {
-        desktop: std.ffi.Ptr.null()
+        desktop: .None
         generation: generation.clone()
         handles: []
         next_handle: 0
     }
-    defer { invalidate(mut session) }
+    defer { close(move session) }
     let negotiated = false
     let chunk = std.bytes.Bytes.new()
     let line = std.bytes.Bytes.new()
@@ -261,7 +222,7 @@ priv fn connect(generation: str) needs { X11, std.sys.Env, std.sys.Stdio } fails
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, X11 } {
+    provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() != 1 || args[0] != "connect" {
             std.sys.Stdio.eprintln("Usage: omsubsys-server-blood connect")
@@ -276,15 +237,6 @@ pub fn main() -> u8 {
         }
         0
     }
-}
-
-test "local display requires a local X11 address" {
-    assert local_display(":0")
-    assert local_display(":99.0")
-    assert !local_display(":")
-    assert !local_display(":99.")
-    assert !local_display(":99.0.0")
-    assert !local_display("localhost:99")
 }
 
 test "only complete JSON requests are accepted" {

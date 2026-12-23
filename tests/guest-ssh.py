@@ -33,7 +33,8 @@ def window_fixture():
         "add", DISPLAY, "MIT-MAGIC-COOKIE-1", cookie)
     return subprocess.Popen([
         "runuser", "-u", USER, "--", "Xvfb", DISPLAY,
-        "-screen", "0", "800x600x24", "-nolisten", "tcp", "-auth", AUTHORITY,
+        "-screen", "0", "800x600x24", "-screen", "1", "640x480x24",
+        "-nolisten", "tcp", "-auth", AUTHORITY,
     ])
 
 
@@ -57,9 +58,11 @@ def ssh_fixture(root):
             "-o", "LogLevel=ERROR", f"{USER}@127.0.0.1"]
 
 
-def connect(ssh, authority=AUTHORITY):
-    remote = shlex.join(["env", f"DISPLAY={DISPLAY}", f"XAUTHORITY={authority}",
-                         "omsubsys-server-blood", "connect"])
+def connect(ssh, authority=AUTHORITY, display=DISPLAY):
+    env = ["env", "-u", "XAUTHORITY", f"DISPLAY={display}"]
+    if authority is not None:
+        env.append(f"XAUTHORITY={authority}")
+    remote = shlex.join([*env, "omsubsys-server-blood", "connect"])
     return [*ssh, remote]
 
 
@@ -139,6 +142,25 @@ def test_framing(ssh):
     assert_fault(json.loads(denied.stdout), "display_unavailable")
 
 
+def test_display_setup(ssh):
+    hello = json.dumps(HELLO) + "\n"
+    snapshot = json.dumps(SNAPSHOT) + "\n"
+    result = run(*connect(ssh, authority=None, display=f"{DISPLAY}.1"),
+                 input=hello + snapshot, text=True, capture_output=True)
+    welcome, inventory = map(json.loads, result.stdout.splitlines())
+    assert welcome["ok"]["version"] == 1, welcome
+    assert inventory == {"ok": {"windows": []}}, inventory
+
+    wrong_authority = HOME / "wrong-xauthority"
+    run("runuser", "-u", USER, "--", "xauth", "-f", wrong_authority,
+        "add", DISPLAY, "MIT-MAGIC-COOKIE-1", os.urandom(16).hex(), capture_output=True)
+    result = run(*connect(ssh, authority=wrong_authority), input=hello, text=True, capture_output=True)
+    assert_fault(json.loads(result.stdout), "display_unavailable")
+
+    result = run(*connect(ssh, display=f"{DISPLAY}.2"), input=hello, text=True, capture_output=True)
+    assert_fault(json.loads(result.stdout), "display_unavailable")
+
+
 if __name__ == "__main__":
     assert os.getuid() == 0, "Run only inside the disposable fixture container"
     run("useradd", "-m", "-s", "/bin/sh", USER)
@@ -153,6 +175,7 @@ if __name__ == "__main__":
             assert socket.is_socket(), "Xvfb did not start"
             test_session(ssh)
             test_framing(ssh)
+            test_display_setup(ssh)
         finally:
             xvfb.terminate()
     print("Blood hello, snapshot, framing and X11 authorization passed over SSH")

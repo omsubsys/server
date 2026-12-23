@@ -13,7 +13,7 @@ printf '%s\n' '{"op":"hello","version":1}' '{"op":"snapshot"}' |
   ssh -T user@guest '~/.local/bin/omsubsys-server-blood connect'
 ```
 
-Supply a local display such as `:0` or `:0.0`. The authenticated X11 display is the trust boundary.
+Supply a local display such as `:0` or `:0.0`. The Blood X11 client connects to the display’s Unix socket and uses its `MIT-MAGIC-COOKIE-1` entry from `XAUTHORITY` or, when unset, `$HOME/.Xauthority`. The authenticated X11 display is the trust boundary.
 
 Control messages are newline-delimited UTF-8 JSON objects. The client sends one request per line, at most 8,192 bytes including the newline. Responses contain either `{"ok":{…}}` or `{"error":{"code":"…","message":"…"}}`.
 

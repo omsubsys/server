@@ -2,12 +2,4 @@ Package {
     name: "guest_control"
     version: "0.1.0"
     entry: "guest_control.main"
-    ffi: Ffi {
-        symbols: ["guest_x11_open", "guest_x11_close", "guest_x11_refresh", "guest_x11_window"]
-        linux: Link {
-            c_sources: ["x11.c"]
-            c_flags: ["-Wall", "-Wextra", "-Werror"]
-            libs: ["xcb", "Xau", "Xdmcp"]
-        }
-    }
 }
