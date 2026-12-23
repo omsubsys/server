@@ -41,7 +41,7 @@ concurrency:
 
 jobs:
   code-review:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     if: |
       (
@@ -66,7 +66,7 @@ jobs:
       - name: Get PR context
         id: pr-context
         if: github.event_name == 'issue_comment'
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const prNumber = context.issue.number;
@@ -77,20 +77,20 @@ jobs:
             });
             core.setOutput('base_ref', pullRequest.base.ref);
             core.setOutput('head_sha', pullRequest.head.sha);
-            core.setOutput('title', pullRequest.title);
 
       - name: Sign in to OpenCode
         id: opencode-auth
         env:
           AUDIENCE: https://opencode.ai/console
+          OPENCODE_CLIENT_ID: sk_3d00dc56-d1e8-4a95-9c36-ea9dce91ef9a
         run: |
           set -euo pipefail
-          oidc=$(curl -sSf --oauth2-bearer "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          oidc=$(curl -sSf -m 30 --connect-timeout 10 --oauth2-bearer "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -er .value)
-          token=$(curl -sSf https://opencode.ai/console/auth/oauth/token \
+          token=$(curl -sSf -m 30 --connect-timeout 10 https://opencode.ai/console/auth/oauth/token \
             -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
             -d subject_token_type=urn:ietf:params:oauth:token-type:jwt \
-            -d client_id=sk_3d00dc56-d1e8-4a95-9c36-ea9dce91ef9a \
+            -d client_id="$OPENCODE_CLIENT_ID" \
             -d subject_token="$oidc" | jq -er .access_token)
           echo "::add-mask::$token"
           echo "token=$token" >> "$GITHUB_OUTPUT"
@@ -105,9 +105,8 @@ jobs:
           llm_protocol: openai
           llm_extra_headers: 'x-opencode-session={ocr_session_key}'
           ocr_version: '1.14.17'
-          base_ref: ${{ steps.pr-context.outputs.base_ref }}
-          head_sha: ${{ steps.pr-context.outputs.head_sha }}
-          background: ${{ steps.pr-context.outputs.title || github.event.pull_request.title }}
+          base_ref: ${{ steps.pr-context.outputs.base_ref || github.event.pull_request.base.ref }}
+          head_sha: ${{ steps.pr-context.outputs.head_sha || github.event.pull_request.head.sha }}
           incremental: 'true'
           incremental_overlap_mode: 'inclusive_iou'
           incremental_overlap_threshold: '0.5'
