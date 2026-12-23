@@ -1,0 +1,9 @@
+{
+  "exclude": [".github/dependabot.yml", "**/*.md", ".dockerignore", ".gitignore"],
+  "rules": [
+    {
+      "path": "**/*",
+      "rule": "Review for correctness bugs, security issues, and data loss only. Do not report style, naming, documentation-header, struct-prefix, allocation-size, test-coverage, or defensive-null-check suggestions. Do not speculate about packages or tools not visible in the diff; verify against the file before claiming something is missing."
+    }
+  ]
+}

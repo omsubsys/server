@@ -110,3 +110,7 @@ jobs:
           incremental: 'true'
           incremental_overlap_mode: 'inclusive_iou'
           incremental_overlap_threshold: '0.5'
+          route_severity_below: medium
+          route_categories: style,documentation,test,performance,other,maintainability
+          sticky_summary: 'true'
+          checkpoint_range: 'true'
