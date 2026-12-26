@@ -1,0 +1,143 @@
+namespace guest_control.bridge
+
+// Listing and opening apps goes through x11-bridge-agent.
+
+priv const LIST_NS: u64 = 5000000000
+priv const OPEN_NS: u64 = 23000000000
+priv const HANGUP_NS: u64 = 2000000000
+priv const MAX_LIST: u64 = 1048576
+priv const SIGKILL: i32 = 9
+
+/// The agent failed, answered nonsense, or took too long.
+@derive(Copy)
+pub enum Failure {
+    Failed
+    TimedOut
+}
+
+@derive(std.Json)
+pub struct App {
+    pub id: str
+    pub name: str
+}
+
+/// Where the agent should be installed.
+pub fn path() -> Option<str> needs { std.sys.Env } {
+    let path = if std.sys.Env.var("LAUNCHPAD_X11_BRIDGE") is .Some(value) {
+        value
+    } else {
+        let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+        std.path.join(home, ".local/bin/x11-bridge-agent")
+    }
+    if path.starts_with("/") { .Some(path) } else { .None }
+}
+
+pub fn installed(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+    let stat = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return false }
+    stat.kind is .File && stat.mode.to_u32() & 0x49 != 0
+}
+
+priv fn start(path: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { Failure } {
+    let command = std.sys.command(path)
+    command.args = args.clone()
+    std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: true
+    }) catch { std.sys.IoError { .. } => fail .Failed }
+}
+
+/// End the agent and leave the app it started running. `IoChild.abort` kills
+/// all descendants, which can include that app.
+priv fn hang_up(move child: std.sys.IoChild) needs { std.sys.Process } {
+    std.sys.IoChild.close_stdin(mut child)
+    let exited = std.sys.IoChild.wait_within(mut child, HANGUP_NS) catch { std.sys.IoError { .. } => .None }
+    if exited.is_none() {
+        std.sys.Process.kill(std.sys.IoChild.pid(child).to_u64(), SIGKILL) ?? ()
+    }
+    let _ = std.sys.IoChild.wait(move child) ?? .Unknown
+}
+
+/// Read until `done` accepts the output or the agent closes it.
+priv fn read(mut child: std.sys.IoChild, deadline: u64, limit: u64, one_line: bool) -> std.bytes.Bytes
+    needs { std.sys.Clock } fails { Failure } {
+    let output = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .TimedOut }
+        let count = std.sys.IoChild.read_stdout_within(mut child, mut output, deadline - now) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut { fail .TimedOut }
+                fail .Failed
+            }
+        }
+        if output.len() > limit { fail .Failed }
+        if count == 0 || (one_line && output.byte(output.len() - 1) == '\n') { return output }
+    }
+}
+
+priv fn parse_apps(text: str) -> Option<Vec<App>> {
+    let apps: Vec<App> = []
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
+        apps.push(App { id: parts[0].clone(), name: parts[1].clone() })
+    }
+    .Some(apps)
+}
+
+pub fn list(path: str) -> Vec<App> needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let deadline = std.sys.Clock.now() + LIST_NS
+    let child = start(path, ["--desktop", "list"])?
+    // Listing starts no app, so the agent needs no time to finish.
+    errdefer { std.sys.IoChild.abort(move child) }
+    let output = read(mut child, deadline, MAX_LIST, false)?
+    let now = std.sys.Clock.now()
+    let left = if now < deadline { deadline - now } else { 0 }
+    let exit = std.sys.IoChild.wait_within(mut child, left) catch { std.sys.IoError { .. } => fail .Failed }
+    let .Some(exit) = exit else { fail .TimedOut }
+    if !(exit is .Code { code: 0 }) { fail .Failed }
+    let text = output.to_str() catch { std.Malformed { .. } => fail .Failed }
+    let .Some(apps) = parse_apps(text) else { fail .Failed }
+    hang_up(move child)
+    apps
+}
+
+priv fn parse_window(line: str) -> Option<u32> {
+    if !line.ends_with("\n") { return .None }
+    let id = std.num.parse_u64(line[0..line.len() - 1].clone()) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if id == 0 || id > 4294967295 { return .None }
+    .Some(id.to_u32())
+}
+
+/// Open an app, or find its running window. Answers the first visible window.
+pub fn open(path: str, app: str) -> u32
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let random = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail .Failed }
+    let deadline = std.sys.Clock.now() + OPEN_NS
+    let child = start(path, ["--desktop", "open", std.enc.hex_str(random.view_of()), app.clone()])?
+    defer { hang_up(move child) }
+    let output = read(mut child, deadline, 32, true)?
+    let line = output.to_str() catch { std.Malformed { .. } => fail .Failed }
+    let .Some(window) = parse_window(line) else { fail .Failed }
+    window
+}
+
+test "app lists need an ID and a name on every line" {
+    let .Some(apps) = parse_apps("a.desktop\tA b\nc.desktop\tC\n") else { assert false; return }
+    assert apps.len() == 2 && apps[0].name == "A b" && apps[1].id == "c.desktop"
+    assert parse_apps("a.desktop\n").is_none()
+    assert parse_apps("\tA\n").is_none()
+    assert parse_apps("a\tb\tc\n").is_none()
+}
+
+test "a window ID is one positive number on its own line" {
+    assert parse_window("4194313\n") is .Some(4194313)
+    for bad in ["0\n", "12", "4294967296\n", "-1\n", "\n", "x\n"] { assert parse_window(bad).is_none() }
+}

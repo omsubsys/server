@@ -2,4 +2,5 @@ Package {
     name: "guest_control"
     version: "0.1.0"
     entry: "guest_control.main"
+    ffi: Ffi { symbols: ["splice"] }
 }
