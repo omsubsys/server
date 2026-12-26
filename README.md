@@ -37,4 +37,4 @@ docker run --rm --network none omsubsys-blood-control
 
 If Docker Desktop runs the x86-64 compiler through Rosetta and reports `bss_size overflow`, add `--build-arg BLOOD_USE_QEMU=1` to the x86-64 build.
 
-The image pins Blood 0.0.19, runs its tests, lint and checks, and checks the executable for dynamic dependencies. The SSH fixture starts an unprivileged account and authenticated Xvfb, then checks negotiation, window inventory, request framing and display access.
+The image pins Blood 0.0.23, runs its tests, lint and checks, and checks the executable for dynamic dependencies. The SSH fixture starts an unprivileged account and authenticated Xvfb, then checks negotiation, window inventory, request framing and display access.
