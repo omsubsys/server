@@ -1,0 +1,444 @@
+namespace guest_control.control
+
+priv const MAX_REQUEST: u64 = 8192
+priv const MAX_APP: u64 = 4096
+/// A client that does not read its answers loses its connection after this long.
+priv const SEND_SECONDS: i64 = 5
+
+@derive(std.Json)
+pub struct Fault {
+    code: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct Failed {
+    error: Fault
+}
+
+@derive(Copy, std.Json)
+priv struct Answer<T> {
+    ok: T
+}
+
+@derive(std.Json)
+priv struct Hello {
+    version: u32
+    generation: str
+    adapter: str
+    capabilities: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Apps {
+    apps: Vec<guest_control.bridge.App>
+}
+
+@derive(std.Json)
+priv struct Window {
+    handle: str
+    title: str
+    width: u32
+    height: u32
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    windows: Vec<Window>
+}
+
+@derive(std.Json)
+priv struct Launched {
+    handle: str
+}
+
+@derive(std.Json)
+priv struct Resolved {
+    transport: str
+    argv: Vec<str>
+}
+
+/// What the `stream` command needs to start the bridge.
+@derive(std.Json)
+pub struct Target {
+    pub argv: Vec<str>
+    pub xauthority: Option<str>
+}
+
+@derive(Copy, std.Json)
+priv struct Closed {
+    accepted: bool
+}
+
+priv enum Request {
+    Hello { version: u64 }
+    ListApps
+    Snapshot
+    Launch { app: str }
+    ResolveAttach { handle: str, input: bool }
+    // Used by this program's own `stream` command.
+    Stream { handle: str, input: bool }
+    Close { handle: str }
+    Unsupported
+}
+
+@derive(Copy)
+priv struct Handle {
+    id: u32
+    number: u64
+}
+
+/// State shared by every connection of one account.
+pub linear struct Service {
+    priv address: guest_control.x11.Address
+    priv desktop: Option<guest_control.x11.Desktop>
+    priv bridge: str
+    priv executable: str
+    priv generation: str
+    priv handles: Vec<Handle>
+    priv next_handle: u64
+}
+
+pub fn service(move address: guest_control.x11.Address, bridge: str, executable: str, generation: str) -> Service {
+    Service {
+        address
+        desktop: .None
+        bridge: bridge.clone()
+        executable: executable.clone()
+        generation: generation.clone()
+        handles: []
+        next_handle: 0
+    }
+}
+
+pub fn close(move service: Service) needs { std.sys.Net } {
+    let Service { desktop, .. } = move service
+    if (move desktop) is .Some(opened) { guest_control.x11.close(move opened) }
+}
+
+priv fn fault(code: str, message: str) -> Fault {
+    Fault { code: code.clone(), message: message.clone() }
+}
+
+pub fn encode_fault(code: str, message: str) -> str {
+    std.json.encode(Failed { error: fault(code, message) })
+}
+
+priv fn display_fault() -> Fault {
+    fault("display_unavailable", "Cannot query the authenticated X11 display")
+}
+
+priv fn stale_fault() -> Fault {
+    fault("stale_handle", "Window handle is no longer valid")
+}
+
+priv fn bridge_fault(failure: guest_control.bridge.Failure) -> Fault {
+    match failure {
+        .Failed => fault("bridge_failed", "x11-bridge-agent operation failed")
+        .TimedOut => fault("bridge_timeout", "x11-bridge-agent did not respond in time")
+    }
+}
+
+priv fn parse_request(line: [u8]) -> Option<Request> fails { std.json.Bad, std.Malformed } {
+    std.bytes.validate_utf8(line)?
+    // next_doc checks the whole value before looking up individual fields.
+    let input = std.json.Cursor.new(line)
+    let .Some(request) = input.next_doc()? else { return .None }
+    let parsed: Request = match request.field("op")?.as_str()? {
+        "hello" => {
+            let version = request.field("version")?.as_u64()?
+            if version > 4294967295 { return .None }
+            .Hello { version }
+        }
+        "list_apps" => .ListApps
+        "snapshot" => .Snapshot
+        "launch" => .Launch { app: request.field("app")?.as_str()? }
+        "resolve_attach" => .ResolveAttach { handle: request.field("handle")?.as_str()?, input: wants_input(request)? }
+        "_stream" => .Stream { handle: request.field("handle")?.as_str()?, input: wants_input(request)? }
+        "close" => .Close { handle: request.field("handle")?.as_str()? }
+        _ => .Unsupported
+    }
+    if input.at_end() { .Some(parsed) } else { .None }
+}
+
+priv fn wants_input(request: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(field) = request.get_field("input")? else { return false }
+    field.as_bool()?
+}
+
+/// Run `work` on the display; it answers `.None` when the display failed. That
+/// closes the display and retires every handle: after a gap, a window ID can
+/// belong to a different window.
+priv fn Service.on_display<R>(mut s: Service, work: (mut guest_control.x11.Desktop) -> Option<R> from { work }) -> R
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Fault } {
+    let previous = std.mem.replace(mut s.desktop, .None)
+    let desktop = match move previous {
+        .Some(opened) => move opened
+        .None => guest_control.x11.open(s.address) catch {
+            guest_control.x11.Unavailable { .. } => {
+                s.handles.clear()
+                fail display_fault()
+            }
+            std.sys.IoError { .. } => {
+                s.handles.clear()
+                fail display_fault()
+            }
+        }
+    }
+    let .Some(result) = work(mut desktop) else {
+        guest_control.x11.close(move desktop)
+        s.handles.clear()
+        fail display_fault()
+    }
+    let empty = std.mem.replace(mut s.desktop, .Some(move desktop))
+    if (move empty) is .Some(other) { guest_control.x11.close(move other) }
+    result
+}
+
+/// Give each window its handle number. Both lists are in window ID order. A
+/// window that was destroyed since the last look gets a new number even if its
+/// ID is back.
+priv fn renumber(old: Vec<Handle>, windows: Vec<guest_control.x11.Window>, mut next: u64) -> Vec<Handle> {
+    let handles = Vec.with_capacity<Handle>(windows.len())
+    let index: u64 = 0
+    for window in windows {
+        while index < old.len() && old[index].id < window.id { index += 1 }
+        let known = index < old.len() && old[index].id == window.id && !window.destroyed
+        let number = if known { old[index].number } else {
+            next += 1
+            next
+        }
+        handles.push(Handle { id: window.id, number })
+    }
+    handles
+}
+
+priv fn Service.name(s: Service, number: u64) -> str {
+    let generation = s.generation
+    "$generation-$number"
+}
+
+priv fn Service.refresh(mut s: Service) -> Vec<guest_control.x11.Window>
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Fault } {
+    let windows = s.on_display { mut desktop => try { .Some(guest_control.x11.snapshot(mut desktop)?) } catch {
+        guest_control.x11.Unavailable { .. } => .None
+        std.sys.IoError { .. } => .None
+    } }?
+    let next = s.next_handle
+    s.handles = renumber(s.handles, windows, mut next)
+    s.next_handle = next
+    windows
+}
+
+/// The window a handle stands for right now.
+priv fn Service.window(mut s: Service, handle: str) -> u32
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Fault } {
+    let _ = s.refresh()?
+    for known in s.handles {
+        if s.name(known.number) == handle { return known.id }
+    }
+    fail stale_fault()
+}
+
+priv fn Service.has(mut s: Service, extension: str) -> bool
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Fault } {
+    s.on_display { mut desktop => try { .Some(guest_control.x11.has_extension(mut desktop, extension)?) } catch {
+        guest_control.x11.Unavailable { .. } => .None
+        std.sys.IoError { .. } => .None
+    } }?
+}
+
+priv fn Service.capabilities(mut s: Service) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Fault } {
+    // Ask first, so that an unusable display is always reported.
+    let resources = s.has("X-Resource")?
+    let names: Vec<str> = ["snapshot", "close"]
+    if !guest_control.bridge.installed(s.bridge) { return names }
+    names.push("list_apps")
+    if resources { names.push("launch") }
+    if s.has("Composite")? && s.has("DAMAGE")? {
+        names.push("resolve_attach")
+        if s.has("XTEST")? { names.push("input") }
+    }
+    names
+}
+
+priv fn Service.apps(s: Service) -> Vec<guest_control.bridge.App>
+    needs { std.sys.Process, std.sys.Clock } fails { Fault } {
+    guest_control.bridge.list(s.bridge) catch { failure => fail bridge_fault(failure) }
+}
+
+priv fn Service.launch(mut s: Service, app: str) -> str
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Fault } {
+    if !s.has("X-Resource")? { fail fault("unsupported", "The display does not provide XRes") }
+    let known = false
+    if !app.is_empty() && app.len() <= MAX_APP {
+        for entry in s.apps()? {
+            if entry.id == app { known = true }
+        }
+    }
+    if !known { fail fault("unknown_app", "App ID is absent from the desktop catalogue") }
+    let window = guest_control.bridge.open(s.bridge, app) catch { failure => fail bridge_fault(failure) }
+    let _ = s.refresh()?
+    for handle in s.handles {
+        if handle.id == window { return s.name(handle.number) }
+    }
+    fail fault("window_unavailable", "Launched application has no visible X11 window")
+}
+
+/// The bridge command that streams a window.
+priv fn Service.target(mut s: Service, handle: str, input: bool) -> Target
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Fault } {
+    let window = s.window(handle)?
+    if !guest_control.bridge.installed(s.bridge) { fail bridge_fault(.Failed) }
+    if !s.has("Composite")? || !s.has("DAMAGE")? {
+        fail fault("unsupported", "The display does not provide Composite and Damage")
+    }
+    if input && !s.has("XTEST")? { fail fault("unsupported", "The display does not provide XTEST input") }
+    let argv: Vec<str> = [
+        s.bridge.clone(), "--display", s.address.display.clone(), "--window", std.text.show(window)
+    ]
+    if input { argv.push("--allow-input") }
+    Target { argv, xauthority: s.address.authority.clone() }
+}
+
+priv fn Service.close_window(mut s: Service, handle: str)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Fault } {
+    let window = s.window(handle)?
+    let result = s.on_display { mut desktop => try { .Some(guest_control.x11.close_window(mut desktop, window)?) } catch {
+        guest_control.x11.Unavailable { .. } => .None
+        std.sys.IoError { .. } => .None
+    } }?
+    match result {
+        .Sent => ()
+        .Gone => fail stale_fault()
+        .Refused => fail fault("unsupported", "The window does not accept WM_DELETE_WINDOW")
+    }
+}
+
+priv fn Service.execute(mut s: Service, request: Request) -> str
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Fault } {
+    match request {
+        .Hello { version } => {
+            if version != 1 { fail fault("incompatible_version", "Server requires protocol version 1") }
+            let capabilities = s.capabilities()?
+            std.json.encode(Answer { ok: Hello { version: 1, generation: s.generation.clone(), adapter: "x11-bridge", capabilities } })
+        }
+        .ListApps => std.json.encode(Answer { ok: Apps { apps: s.apps()? } })
+        .Snapshot => {
+            let current = s.refresh()?
+            let windows = Vec.with_capacity<Window>(current.len())
+            for index in 0..current.len() {
+                windows.push(Window {
+                    handle: s.name(s.handles[index].number)
+                    title: current[index].title.clone()
+                    width: current[index].width
+                    height: current[index].height
+                })
+            }
+            std.json.encode(Answer { ok: Snapshot { windows } })
+        }
+        .Launch { app } => std.json.encode(Answer { ok: Launched { handle: s.launch(app)? } })
+        .ResolveAttach { handle, input } => {
+            let _ = s.target(handle, input)?
+            let argv: Vec<str> = [s.executable.clone(), "stream", handle.clone()]
+            if input { argv.push("--input") }
+            std.json.encode(Answer { ok: Resolved { transport: "x11-bridge-stdio", argv } })
+        }
+        .Stream { handle, input } => std.json.encode(Answer { ok: s.target(handle, input)? })
+        .Close { handle } => {
+            s.close_window(handle)?
+            std.json.encode(Answer { ok: Closed { accepted: true } })
+        }
+        .Unsupported => fail fault("unsupported", "Unknown control operation")
+    }
+}
+
+priv fn respond(service: std.sync.Mutex<Service>, mut negotiated: bool, line: [u8]) -> str
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(request) = (parse_request(line) ?? .None) else {
+        return encode_fault("bad_request", "Invalid request JSON or fields")
+    }
+    let hello = request is .Hello { .. }
+    if hello && negotiated { return encode_fault("bad_request", "Already negotiated") }
+    if !hello && !negotiated { return encode_fault("handshake_required", "Send hello first") }
+    let answer: std.Result<str, Fault> = service.with { mut s => try s.execute(request) }
+    match answer {
+        .Ok(text) => {
+            negotiated = true
+            text
+        }
+        .Err(error) => std.json.encode(Failed { error })
+    }
+}
+
+/// Send one line. False when the client is gone or not reading.
+pub fn send(socket: std.os.Fd, response: str) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let line = "$response\n"
+    try {
+        with_timeout(std.time.seconds(SEND_SECONDS)) { std.sys.Net.send(socket, line)? }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.tasks.Timeout { .. } => false
+    }
+}
+
+/// Answer requests from one client until it closes the connection.
+pub fn converse(socket: std.os.Fd, service: std.sync.Mutex<Service>)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let framing = encode_fault("bad_request", "Expected a newline-terminated request of at most 8192 bytes")
+    let negotiated = false
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let count = std.sys.Net.recv_upto(socket, mut chunk, MAX_REQUEST) catch { std.sys.IoError { .. } => return }
+        if count == 0 {
+            if !line.is_empty() { let _ = send(socket, framing) }
+            return
+        }
+        for byte in chunk.view_of() {
+            if line.len() == MAX_REQUEST {
+                let _ = send(socket, framing)
+                return
+            }
+            line.push_byte(byte)
+            if byte == '\n' {
+                if !send(socket, respond(service, mut negotiated, line.view_of())) { return }
+                line.clear()
+            }
+        }
+    }
+}
+
+test "requests need their fields" {
+    assert (parse_request("{\"op\":\"hello\",\"version\":1}") ?? .None) is .Some(.Hello { version: 1 })
+    assert (parse_request("{\"op\":\"file_transfer\"}") ?? .None) is .Some(.Unsupported)
+    assert (parse_request("{\"op\":\"resolve_attach\",\"handle\":\"g-1\"}") ?? .None) is .Some(.ResolveAttach { input: false, .. })
+    assert (parse_request("{\"op\":\"resolve_attach\",\"handle\":\"g-1\",\"input\":true}") ?? .None) is .Some(.ResolveAttach { input: true, .. })
+    for bad in [
+        "{\"op\":\"snapshot\"} {}", "{\"op\":\"launch\"}", "{\"op\":\"close\",\"handle\":7}"
+        "{\"op\":\"resolve_attach\",\"handle\":\"g-1\",\"input\":null}", "{\"op\":\"hello\",\"version\":4294967296}", "[]", ""
+    ] {
+        assert (parse_request(bad) ?? .None).is_none()
+    }
+}
+
+priv fn seen(id: u32, destroyed: bool) -> guest_control.x11.Window {
+    guest_control.x11.Window { id, width: 1, height: 1, title: "", destroyed }
+}
+
+test "handles last as long as their window" {
+    let next: u64 = 0
+    let first = renumber([], [seen(3, false), seen(7, false)], mut next)
+    assert first[0].number == 1 && first[1].number == 2
+    let second = renumber(first, [seen(5, false), seen(7, false)], mut next)
+    assert second[0].number == 3 && second[1].number == 2
+    // The same ID, but the window behind it was replaced.
+    let third = renumber(second, [seen(7, true)], mut next)
+    assert third.len() == 1 && third[0].number == 4
+    // A window that was missing for one look does not get its old handle back.
+    let fourth = renumber(third, [seen(5, false)], mut next)
+    assert fourth[0].number == 5
+}

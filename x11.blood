@@ -4,6 +4,7 @@ priv const COOKIE_NAME: str = "MIT-MAGIC-COOKIE-1"
 priv const MAX_WINDOWS: u64 = 4096
 priv const TITLE_BYTES: u64 = 512
 priv const MAX_REPLY_WORDS: u64 = 65535 // QueryTree has a 16-bit child count.
+priv const ATOM_ATOM: u32 = 4
 priv const ATOM_STRING: u32 = 31
 priv const ATOM_WINDOW: u32 = 33
 priv const ATOM_WM_NAME: u32 = 39
@@ -26,6 +27,8 @@ pub linear struct Desktop {
     priv clients: u32
     priv title: u32
     priv utf8: u32
+    priv protocols: u32
+    priv delete: u32
     priv destroyed: Vec<u32>
 }
 
@@ -51,6 +54,25 @@ priv fn parse_number(value: str) -> Option<u32> {
         }
     }
     .Some(number.to_u32())
+}
+
+/// Where the display is and how to sign in to it.
+pub struct Address {
+    pub display: str
+    /// The `XAUTHORITY` variable, if it is set.
+    pub authority: Option<str>
+    priv authority_file: str
+    priv host: str
+}
+
+/// The display named by the environment, or `.None` when it is not a local one.
+pub fn address() -> Option<Address> needs { std.sys.Env } {
+    let display = std.sys.Env.var("DISPLAY") ?? ""
+    if parse_display(display).is_none() { return .None }
+    let authority = std.sys.Env.var("XAUTHORITY")
+    let host = std.sys.Env.var("XAUTHLOCALHOSTNAME") ?? (std.sys.Env.hostname() ?? "")
+    let authority_file = authority.clone() ?? std.path.join(std.sys.Env.var("HOME") ?? "/", ".Xauthority")
+    .Some(Address { display, authority, authority_file, host })
 }
 
 priv fn parse_display(value: str) -> Option<Display> {
@@ -96,19 +118,10 @@ priv fn authority_cookie(bytes: [u8], host: [u8], display: [u8]) -> Option<std.b
     .None
 }
 
-priv fn read_cookie(number: str) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs }
+priv fn read_cookie(address: Address, number: str) -> std.bytes.Bytes needs { std.sys.Fs }
     fails { Unavailable, std.sys.IoError } {
-    let path = if std.sys.Env.var("XAUTHORITY") is .Some(value) {
-        value
-    } else {
-        let .Some(home) = std.sys.Env.var("HOME") else { fail Unavailable {} }
-        std.path.join(home, ".Xauthority")
-    }
-    let host = if std.sys.Env.var("XAUTHLOCALHOSTNAME") is .Some(value) {
-        value
-    } else { std.sys.Env.hostname()? }
-    let bytes = std.sys.Fs.read(path)?
-    let .Some(cookie) = authority_cookie(bytes, host, number) else { fail Unavailable {} }
+    let bytes = std.sys.Fs.read(address.authority_file)?
+    let .Some(cookie) = authority_cookie(bytes, address.host, number) else { fail Unavailable {} }
     move cookie
 }
 
@@ -269,12 +282,11 @@ priv fn intern(mut desktop: Desktop, name: str) -> u32
     atom
 }
 
-pub fn open() -> Desktop needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net }
+pub fn open(address: Address) -> Desktop needs { std.sys.Fs, std.sys.Unix, std.sys.Net }
     fails { Unavailable, std.sys.IoError } {
-    let .Some(value) = std.sys.Env.var("DISPLAY") else { fail Unavailable {} }
-    let .Some(display) = parse_display(value) else { fail Unavailable {} }
+    let .Some(display) = parse_display(address.display) else { fail Unavailable {} }
     let number = std.text.show(display.number)
-    let cookie = read_cookie(number)?
+    let cookie = read_cookie(address, number)?
     let socket = std.sys.Unix.connect("/tmp/.X11-unix/X$number")?
     let root = setup(socket, display.screen, cookie.view_of()) catch {
         Unavailable { .. } => {
@@ -293,12 +305,16 @@ pub fn open() -> Desktop needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.
         clients: 0
         title: 0
         utf8: 0
+        protocols: 0
+        delete: 0
         destroyed: []
     }
     errdefer { close(move desktop) }
     desktop.clients = intern(mut desktop, "_NET_CLIENT_LIST")?
     desktop.title = intern(mut desktop, "_NET_WM_NAME")?
     desktop.utf8 = intern(mut desktop, "UTF8_STRING")?
+    desktop.protocols = intern(mut desktop, "WM_PROTOCOLS")?
+    desktop.delete = intern(mut desktop, "WM_DELETE_WINDOW")?
     move desktop
 }
 
@@ -409,7 +425,6 @@ priv fn read_window(mut desktop: Desktop, id: u32) -> Option<Window>
 
 pub fn snapshot(mut desktop: Desktop) -> Vec<Window>
     needs { std.sys.Net } fails { Unavailable, std.sys.IoError } {
-    desktop.destroyed.clear()
     let ids = window_ids(mut desktop)?
     let windows = Vec.with_capacity<Window>(ids.len())
     for index in 0..ids.len() {
@@ -422,8 +437,7 @@ pub fn snapshot(mut desktop: Desktop) -> Vec<Window>
         }
     }
     // A final reply orders destroy notifications against the collected window attributes.
-    let fence = request(43, 1) // GetInputFocus
-    let .Some(_) = exchange(mut desktop, fence.view_of(), .None)? else { fail Unavailable {} }
+    fence(mut desktop)?
     desktop.destroyed.sort()
     let event: u64 = 0
     for window in mut windows {
@@ -432,7 +446,78 @@ pub fn snapshot(mut desktop: Desktop) -> Vec<Window>
         }
         window.destroyed = event < desktop.destroyed.len() && desktop.destroyed[event] == window.id
     }
+    // Other requests can also read destroy notifications, so they are kept until here.
+    desktop.destroyed.clear()
     move windows
+}
+
+/// Wait until the server has handled every earlier request.
+priv fn fence(mut desktop: Desktop) needs { std.sys.Net } fails { Unavailable, std.sys.IoError } {
+    let query = request(43, 1) // GetInputFocus
+    let .Some(_) = exchange(mut desktop, query.view_of(), .None)? else { fail Unavailable {} }
+}
+
+pub fn has_extension(mut desktop: Desktop, name: str) -> bool
+    needs { std.sys.Net } fails { Unavailable, std.sys.IoError } {
+    let query = request(98, (2 + (name.len() + pad4(name.len())) / 4).to_u16())
+    query.push_u16_le(name.len().to_u16())
+    query.push_u16_le(0)
+    query.push_str(name)
+    push_padding(mut query, name.len())
+    let .Some(reply) = exchange(mut desktop, query.view_of(), .None)? else { fail Unavailable {} }
+    reply.byte(8) != 0
+}
+
+@derive(Copy)
+pub enum CloseResult {
+    Sent
+    Gone
+    Refused
+}
+
+/// Ask a window to close, as a title bar's close button does.
+pub fn close_window(mut desktop: Desktop, id: u32) -> CloseResult
+    needs { std.sys.Net } fails { Unavailable, std.sys.IoError } {
+    // Nothing can replace the window between the checks and the request. If
+    // this fails, the caller closes the connection, which ends the grab.
+    let grab = request(36, 1)
+    let _ = send_request(mut desktop, grab.view_of())?
+    let result = close_grabbed(mut desktop, id)?
+    let ungrab = request(37, 1)
+    let _ = send_request(mut desktop, ungrab.view_of())?
+    fence(mut desktop)?
+    result
+}
+
+priv fn close_grabbed(mut desktop: Desktop, id: u32) -> CloseResult
+    needs { std.sys.Net } fails { Unavailable, std.sys.IoError } {
+    fence(mut desktop)?
+    if desktop.destroyed.contains(id) { return .Gone }
+    let protocols = desktop.protocols
+    let delete = desktop.delete
+    let .Some(reply) = property(mut desktop, id, protocols, ATOM_ATOM, 1024)? else { return .Gone }
+    let fields = reply.view_of()
+    let accepts = false
+    if fields[1] == 32 {
+        for index in 0..std.bytes.load_u32_le(fields, 16).to_u64() {
+            if std.bytes.load_u32_le(fields, 32 + index * 4) == delete { accepts = true }
+        }
+    }
+    if !accepts { return .Refused }
+    let event = request(25, 11) // SendEvent
+    event.push_u32_le(id)
+    event.push_u32_le(0) // Event mask: deliver to the window's own client.
+    event.push_byte(33) // ClientMessage
+    event.push_byte(32)
+    event.push_u16_le(0)
+    event.push_u32_le(id)
+    event.push_u32_le(protocols)
+    event.push_u32_le(delete)
+    for _ in 0..4 { event.push_u32_le(0) } // CurrentTime, then unused.
+    let sequence = send_request(mut desktop, event.view_of())?
+    let check = request(43, 1)
+    if exchange(mut desktop, check.view_of(), .Some(sequence))?.is_none() { return .Gone }
+    .Sent
 }
 
 test "local display requires a local X11 address" {

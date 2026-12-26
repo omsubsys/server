@@ -1,0 +1,484 @@
+namespace guest_control.daemon
+
+priv const MAX_CONNECTIONS: u64 = 16
+/// The daemon sends this byte first, so `connect` knows it was accepted.
+priv const ACCEPTED: u8 = 1
+priv const MAX_SOCKET_PATH: u64 = 107
+priv const ACCEPT_NS: u64 = 1000000000
+priv const START_NS: u64 = 3000000000
+priv const HELLO_NS: u64 = 5000000000
+priv const ANSWER_NS: u64 = 30000000000
+priv const DESKTOP_NS: u64 = 5000000000
+priv const LISTENER: u64 = 0
+priv const SIGNALS: u64 = 1
+priv const SIGKILL: i32 = 9
+priv const HELLO_BYTES: u64 = 36
+priv const SPLICE_BYTES: u64 = 1048576
+priv const DESKTOP_VARIABLES: [str; 9] = [
+    "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_DATA_HOME"
+    "XDG_DATA_DIRS", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "HYPRLAND_INSTANCE_SIGNATURE"
+]
+
+pub struct Stopped {
+    pub reason: str
+}
+
+@derive(Copy)
+priv struct Live {
+    count: u64
+    idle_since: u64
+}
+
+shareable extern service Pipes {
+    /// The offsets are null pointers: pipes have none.
+    fn splice(from: i32, from_offset: u64, to: i32, to_offset: u64, length: u64, flags: u32) -> i64 fails { std.os.Errno } = "splice"
+}
+
+priv fn stop(reason: str) -> Stopped { Stopped { reason: reason.clone() } }
+
+/// The private directory that holds the socket and lock.
+priv fn state_directory() -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Stopped, std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { fail stop("HOME must be absolute") }
+    let parent = std.path.join(home, ".local/state")
+    let path = std.path.join(parent, "launchpad-server")
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.create_dir_mode(path, 0x1c0) catch { // 0700
+        std.sys.IoError { kind, path: at } => {
+            if !(kind is .Exists) { fail std.sys.IoError { kind, path: at } }
+        }
+    }
+    let stat = std.sys.Fs.lstat(path)?
+    let owner = std.os.lstat(path) catch { std.os.Errno { .. } => fail stop("cannot check the server state directory") }
+    let mine = std.os.current_euid() is .Some(user) && std.sys.stat_uid(owner) == user
+    if !(stat.kind is .Dir) || !mine || stat.mode.to_u32() & 0x1ff != 0x1c0 {
+        fail stop("server state directory must be owned by the guest user with mode 0700")
+    }
+    path
+}
+
+priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))? > 0
+}
+
+/// Connect to a running daemon. `.None` when there is none, or it is ending.
+priv fn attempt(path: str) -> Option<std.os.Fd> needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Stopped, std.sys.IoError } {
+    let socket = std.sys.Unix.connect(path) catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind is .NotFound { return .None }
+            if kind is .Other { code } && code == std.os.ECONNREFUSED { return .None }
+            fail std.sys.IoError { kind, path: at }
+        }
+    }
+    errdefer { std.sys.Net.close_quiet(move socket) }
+    if !wait_readable(std.os.Fd.borrow(socket), ACCEPT_NS)? { fail stop("guest server did not accept the connection") }
+    let marker = std.bytes.Bytes.new()
+    let count = std.sys.Net.recv_upto(socket, mut marker, 1) catch { std.sys.IoError { .. } => 0 }
+    if count == 0 {
+        std.sys.Net.close_quiet(move socket)
+        return .None
+    }
+    if marker.byte(0) != ACCEPTED { fail stop("incompatible server socket transport") }
+    .Some(move socket)
+}
+
+/// The desktop variables in the output of `env -0`, or `.None` without a display.
+priv fn desktop_variables(output: [u8]) -> Option<Vec<str>> {
+    let found: Vec<str> = []
+    let display = false
+    for entry in std.text.from_utf8_lossy(output).split("\0") {
+        for name in DESKTOP_VARIABLES {
+            if entry.starts_with("$name=") {
+                found.push(entry.clone())
+                if name == "DISPLAY" && entry.len() > name.len() + 1 { display = true }
+            }
+        }
+    }
+    if display { .Some(found) } else { .None }
+}
+
+/// `base` with `changes` in place of the variables they name.
+priv fn with_variables(base: Vec<(str, str)>, changes: Vec<str>) -> Vec<str> {
+    let result = changes.clone()
+    for (name, value) in base {
+        let entry = "$name=$value"
+        let replaced = false
+        for change in changes {
+            if change.starts_with("$name=") { replaced = true }
+        }
+        if !replaced { result.push(entry) }
+    }
+    result
+}
+
+/// The environment for the daemon: this one, or with the graphical session's
+/// variables from the user's service manager when it has no display.
+priv fn daemon_environment() -> Option<Vec<str>> needs { std.sys.Env, std.sys.Process } fails { Stopped } {
+    if !(std.sys.Env.var("DISPLAY") ?? "").is_empty() { return .None }
+    let command = std.sys.command("systemd-run")
+    command.args = ["--user", "--quiet", "--pipe", "--wait", "/usr/bin/env", "-0"]
+    command.stdout = .Capture
+    command.stderr = .Null
+    command.timeout_ns = DESKTOP_NS
+    let variables: Option<Vec<str>> = try {
+        let output = std.sys.Process.run_status(command)?
+        if output.status is .Code { code: 0 } { desktop_variables(output.stdout) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(found) = variables else {
+        fail stop("set DISPLAY and XAUTHORITY for the guest graphical session or import them into the systemd user environment")
+    }
+    .Some(with_variables(std.sys.Env.vars(), found))
+}
+
+priv fn start_daemon(environment: Option<Vec<str>>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    command.args = ["_serve"]
+    command.env = environment.clone()
+    std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: true
+        detached: true
+    })?
+}
+
+priv fn leave_running(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => ()
+        .Err(std.sys.IoDetachError { child: left, .. }) => { let _ = std.sys.IoChild.wait(move left) ?? .Unknown }
+    }
+}
+
+priv fn connect_or_start(path: str) -> std.os.Fd
+    needs { std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped, std.sys.IoError } {
+    if path.len() > MAX_SOCKET_PATH { fail stop("server socket path exceeds the Linux Unix socket limit") }
+    if attempt(path)? is .Some(socket) { return move socket }
+    let environment = daemon_environment()?
+    let child = start_daemon(environment)?
+    defer { leave_running(move child) }
+    let deadline = std.sys.Clock.now() + START_NS
+    while std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(25))
+        if attempt(path)? is .Some(socket) { return move socket }
+        // The new daemon gives way to one that holds the lock, and that one may
+        // have been about to exit. Try again once it has.
+        if std.sys.IoChild.try_wait(mut child)? is .Some(exit) {
+            if !(exit is .Code { code: 0 }) { break }
+            let next = start_daemon(environment)?
+            leave_running(std.mem.replace(mut child, move next))
+            std.sys.Clock.sleep(std.time.millis(75))
+        }
+    }
+    fail stop("guest server did not start; check DISPLAY, runtime permissions and LAUNCHPAD_IDLE_SECONDS")
+}
+
+priv fn upload(socket: std.os.Fd) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        std.sys.Net.send(socket, chunk.view_of())?
+        chunk.clear()
+    }
+    std.sys.Net.shutdown_write(socket)?
+}
+
+priv fn download(socket: std.os.Fd) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(socket, mut chunk, 65536)? > 0 {
+        std.sys.Stdio.write_out(chunk.view_of())?
+        chunk.clear()
+    }
+}
+
+/// Carry control messages between this process's standard streams and the daemon.
+pub fn relay() needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { Stopped, std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
+    let socket = connect_or_start(std.path.join(state_directory()?, "control.sock"))?
+    defer { std.sys.Net.close_quiet(move socket) }
+    scope {
+        // If this fails, the daemon closes the connection and `download` ends.
+        let sending = fork { upload(socket) ?? () }
+        let ended = try download(socket)
+        // `upload` can still be waiting for input that no longer matters.
+        std.sys.Process.exit(if ended.is_ok() { 0 } else { 1 })
+        std.tasks.Task.join_ok(move sending)
+    }
+}
+
+priv fn idle_limit() -> u64 needs { std.sys.Env } fails { Stopped } {
+    let .Some(value) = std.sys.Env.var("LAUNCHPAD_IDLE_SECONDS") else { return 300 }
+    let seconds = std.num.parse_u64(value) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    if seconds < 1 || seconds > 3600 { fail stop("LAUNCHPAD_IDLE_SECONDS must be 1 through 3600") }
+    seconds
+}
+
+/// Serve one connection after another.
+priv fn work(queue: std.sync.Channel<std.os.Fd>, service: std.sync.Mutex<guest_control.control.Service>, live: std.sync.Mutex<Live>)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    loop {
+        let socket = queue.recv() catch { std.sync.ChannelClosed { .. } => return }
+        guest_control.control.converse(socket, service)
+        std.sys.Net.close_quiet(move socket)
+        let now = std.sys.Clock.now()
+        live.with { mut l =>
+            l.count -= 1
+            l.idle_since = now
+        }
+    }
+}
+
+/// Hand a new connection to a worker, or turn it away when all are taken.
+priv fn admit(move socket: std.os.Fd, queue: std.sync.Channel<std.os.Fd>, live: std.sync.Mutex<Live>)
+    needs { std.sys.Net, std.tasks.Tasks } {
+    let marker = [ACCEPTED]
+    std.sys.Net.send(socket, marker) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move socket)
+            return
+        }
+    }
+    let admitted = live.with { mut l =>
+        let room = l.count < MAX_CONNECTIONS
+        if room { l.count += 1 }
+        room
+    }
+    if !admitted {
+        // A new socket has room for this, so it cannot hold up the daemon.
+        let _ = guest_control.control.send(socket, guest_control.control.encode_fault("busy", "Too many control connections"))
+        std.sys.Net.close_quiet(move socket)
+        return
+    }
+    // There is always room: a connection was counted before it was queued.
+    match queue.send(move socket) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+    }
+}
+
+/// Accept connections until a signal, or until there were none for `idle_ns`.
+priv fn accept_all(listener: std.os.Fd, signals: std.sys.SignalWatcher, idle_ns: u64, queue: std.sync.Channel<std.os.Fd>, live: std.sync.Mutex<Live>)
+    needs { std.sys.Host, std.tasks.Tasks } fails { Stopped, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(listener), std.sys.Token { raw: LISTENER }, readable)?
+    let .Some(signal_fd) = std.sys.Signals.poll_fd(signals) else { fail stop("cannot watch signals") }
+    std.sys.Poll.register_fd(mut poller, signal_fd, std.sys.Token { raw: SIGNALS }, readable)?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(100000000))?
+        for event in events {
+            if event.token.raw == SIGNALS { return }
+            admit(std.sys.Unix.accept(listener)?, queue, live)
+        }
+        let current = live.with { mut l => l }
+        if events.is_empty() && current.count == 0 && std.sys.Clock.now() - current.idle_since >= idle_ns { return }
+    }
+}
+
+/// Run the account's daemon. Returns at once when another one is running.
+pub fn serve() needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { Stopped, std.sys.IoError, std.os.Errno } {
+    let directory = state_directory()?
+    let lock = std.sys.Fs.open(std.path.join(directory, "server.lock"), .ReadWriteCreate)?
+    defer { std.sys.Fs.close_quiet(move lock) }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .WouldBlock { return }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let idle_ns = idle_limit()? * 1000000000
+    let .Some(address) = guest_control.x11.address() else { fail stop("expected a local DISPLAY") }
+    let .Some(bridge) = guest_control.bridge.path() else { fail stop("expected an absolute bridge path") }
+    let random = std.sys.Random.bytes(16)?
+    let service = std.sync.Mutex.new(
+        guest_control.control.service(move address, bridge, std.sys.Process.self_path()?, std.enc.hex_str(random.view_of()))
+    )
+    defer { guest_control.control.close(std.sync.Mutex.into_inner(move service)) }
+
+    let path = std.path.join(directory, "control.sock")
+    if std.sys.Fs.exists(path)? {
+        if !(std.sys.Fs.lstat(path)?.kind is .Other) { fail stop("control.sock is not a socket") }
+        std.sys.Fs.remove(path)?
+    }
+    let listener = std.sys.Unix.listen_with_mode(path, 32, 0x180)? // 0600
+    defer { std.sys.Net.close_quiet(move listener) }
+    let live = std.sync.Mutex.new(Live { count: 0, idle_since: std.sys.Clock.now() })
+    defer { let _ = std.sync.Mutex.into_inner(move live) }
+    let queue = std.sync.Channel.new<std.os.Fd>(MAX_CONNECTIONS)
+    defer { std.sync.Channel.close_drain(move queue) { move left => std.sys.Net.close_quiet(move left) } }
+    // Before the workers start: their threads must not take these signals.
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..MAX_CONNECTIONS { workers.push_linear(fork { work(queue, service, live) }) }
+        let ended: Option<()> = try accept_all(listener, signals, idle_ns, queue, live)
+        let removed: Option<()> = try std.sys.Fs.remove(path)
+        // Workers can be waiting for clients or the bridge.
+        std.sys.Process.exit(if ended.is_some() && removed.is_some() { 0 } else { 1 })
+        queue.close()
+        workers.drain_with { move worker => std.tasks.Task.join_ok(move worker) }
+    }
+}
+
+@derive(std.Json)
+priv struct HelloRequest {
+    op: str
+    version: u32
+}
+
+@derive(std.Json)
+priv struct StreamRequest {
+    op: str
+    handle: str
+    input: bool
+}
+
+@derive(std.Json)
+priv struct TargetAnswer {
+    ok: guest_control.control.Target
+}
+
+/// Send a request and return the answer, which fails when it is an error.
+priv fn ask(socket: std.os.Fd, request: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped, std.sys.IoError } {
+    std.sys.Net.send(socket, "$request\n")?
+    let deadline = std.sys.Clock.now() + ANSWER_NS
+    let answer = std.bytes.Bytes.new()
+    while answer.is_empty() || answer.byte(answer.len() - 1) != '\n' {
+        let now = std.sys.Clock.now()
+        if now >= deadline || !wait_readable(std.os.Fd.borrow(socket), deadline - now)? { fail stop("guest server did not answer") }
+        if std.sys.Net.recv_upto(socket, mut answer, 16384)? == 0 { fail stop("guest server closed the connection") }
+        if answer.len() > 16384 { fail stop("guest server answer is too long") }
+    }
+    let text = std.text.from_utf8_lossy(answer.view_of())
+    if !text.starts_with("{\"ok\":") { fail stop(std.text.trim(text).clone()) }
+    text
+}
+
+priv fn valid_hello(hello: [u8]) -> bool {
+    let start = std.bytes.of_str("SEAM\x01\x00\x01\x00\x04\x00\x00\x00\x00\x00\x00\x00")
+    hello.len() == HELLO_BYTES && hello[0..16] == start.view_of()
+        && std.bytes.load_u64_le(hello, 16) != 0 && std.bytes.load_u64_le(hello, 24) == 0
+}
+
+/// Read exactly the bridge's first message, which it sends once it watches for
+/// the window's destruction.
+priv fn read_hello(output: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Poll, std.sys.Clock, std.os.Libc } fails { Stopped, std.sys.IoError, std.os.Errno } {
+    let deadline = std.sys.Clock.now() + HELLO_NS
+    let hello = std.bytes.Bytes.new()
+    while hello.len() < HELLO_BYTES {
+        let now = std.sys.Clock.now()
+        if now >= deadline || !wait_readable(std.os.Fd.borrow(output), deadline - now)? { fail stop("bridge handshake timed out") }
+        if hello.read_from_fd_upto(output, HELLO_BYTES - hello.len())? == 0 { fail stop("bridge closed before Hello") }
+    }
+    if !valid_hello(hello.view_of()) { fail stop("incompatible x11-bridge Hello") }
+    hello
+}
+
+/// Copy the bridge's output to standard output. Between pipes and sockets the
+/// frames never enter this process.
+priv fn forward(output: std.os.Fd) needs { std.sys.Stdio, std.os.Libc, Pipes } fails { std.sys.IoError, std.os.Errno } {
+    let from = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(output))
+    loop {
+        let moved = Pipes.splice(from, 0, 1, 0, SPLICE_BYTES, 0) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EINVAL || code == std.os.ENOSYS { break }
+                fail std.os.Errno { code }
+            }
+        }
+        if moved == 0 { return }
+    }
+    let chunk = std.bytes.Bytes.new()
+    while chunk.read_from_fd_upto(output, 65536)? > 0 {
+        std.sys.Stdio.write_out(chunk.view_of())?
+        chunk.clear()
+    }
+}
+
+priv fn carry(output: std.os.Fd, socket: std.os.Fd, request: str, answer: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc, Pipes } fails { Stopped, std.sys.IoError, std.os.Errno } {
+    let hello = read_hello(output)?
+    // The window may have gone, and its ID may have been reused, before the
+    // bridge began to watch it. From here on the bridge notices by itself.
+    if ask(socket, request)? != answer { fail stop("stream target changed during attach") }
+    std.sys.Stdio.write_out(hello.view_of())?
+    forward(output)?
+}
+
+/// Stream a window through the bridge, once its handle is known to be good.
+pub fn stream(handle: str, input: bool) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Pipes } fails { Stopped, std.sys.IoError, std.os.Errno } {
+    std.sys.Process.ignore_sigpipe()
+    // Without a daemon, no handle can be good.
+    let .Some(socket) = attempt(std.path.join(state_directory()?, "control.sock"))? else { fail stop("guest server is not running") }
+    defer { std.sys.Net.close_quiet(move socket) }
+    let _ = ask(socket, std.json.encode(HelloRequest { op: "hello", version: 1 }))?
+    let request = std.json.encode(StreamRequest { op: "_stream", handle: handle.clone(), input })
+    let answer = ask(socket, request)?
+    let target = (std.json.decode<TargetAnswer>(answer) catch { std.json.Bad { .. } => fail stop("invalid guest server answer") }).ok
+    if target.argv.is_empty() { fail stop("missing bridge executable") }
+
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut ends, std.os.O_CLOEXEC)?
+    let output = std.os.from_raw(ends.read)
+    defer { std.os.close_quiet(move output) }
+    let writing = std.os.from_raw(ends.write)
+    let command = std.sys.command(target.argv[0])
+    command.args = target.argv.slice(1, target.argv.len())
+    let authority: Vec<str> = if target.xauthority is .Some(path) { ["XAUTHORITY=$path"] } else { [] }
+    let base: Vec<(str, str)> = std.sys.Env.vars().filter { entry => entry.0 != "XAUTHORITY" }
+    command.env = .Some(with_variables(base, authority))
+    let pid = std.sys.Process.pid()
+    let write_end = ends.write
+    let started = try std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Inherit
+        // The end of a pipe this process can splice from.
+        stdout: .File { path: "/proc/$pid/fd/$write_end", append: true }
+        stderr: .Inherit
+        own_group: false
+        reset_sigpipe: true
+    })
+    std.os.close_quiet(move writing)
+    let bridge = (move started)?
+    carry(output, socket, request, answer) catch {
+        error => {
+            std.sys.Process.kill(std.sys.IoChild.pid(bridge).to_u64(), SIGKILL) ?? ()
+            let _ = std.sys.IoChild.wait(move bridge) ?? .Unknown
+            fail error
+        }
+    }
+    if !(std.sys.IoChild.wait(move bridge)? is .Code { code: 0 }) { fail stop("x11-bridge stream failed") }
+}
+
+test "the desktop environment needs a display" {
+    let output = "PATH=/bin\0DISPLAY=:1\0XAUTHORITY=/a b\0DISPLAYED=no\0"
+    let .Some(found) = desktop_variables(output) else { assert false; return }
+    assert found.len() == 2 && found[0] == "DISPLAY=:1" && found[1] == "XAUTHORITY=/a b"
+    assert desktop_variables("DISPLAY=\0XAUTHORITY=/a\0").is_none()
+    let merged = with_variables([("PATH", "/bin"), ("DISPLAY", "")], found)
+    assert merged.len() == 3 && merged.contains("PATH=/bin") && !merged.contains("DISPLAY=")
+}
+
+test "only the bridge's Hello is accepted" {
+    let hello = std.bytes.Bytes.new()
+    hello.push_str("SEAM")
+    for value in [1u16, 1, 4, 0, 0, 0] { hello.push_u16_le(value) }
+    hello.push_u64_le(9)
+    hello.push_u64_le(0)
+    hello.push_u32_le(3)
+    assert valid_hello(hello.view_of())
+    hello.set(4, 2)
+    assert !valid_hello(hello.view_of())
+}

@@ -1,8 +1,10 @@
 FROM debian:bookworm-slim
 
+# The Blood bridge the server is tested with.
+ARG BRIDGE_REV=6229fa988dc863e9382152a9c159dced6c82fef0
 RUN apt-get update && apt-get install -y --no-install-recommends \
     binutils ca-certificates clang-16 curl gcc \
-    openssh-client openssh-server python3 xauth xfonts-base xterm xvfb \
+    dbus libglib2.0-bin openbox openssh-client openssh-server python3 xauth xfonts-base xterm xvfb \
     && rm -rf /var/lib/apt/lists/*
 
 ARG TARGETARCH
@@ -25,8 +27,14 @@ RUN case "$TARGETARCH" in \
 
 ENV PATH=/opt/blood:$PATH BLOOD_CC=/work/tests/clang-static BLOOD_CPU=generic
 WORKDIR /work
-COPY main.blood package.blood x11.blood ./
-COPY tests/clang-static tests/guest-ssh.py ./tests/
+COPY tests/clang-static ./tests/
+RUN mkdir /tmp/bridge \
+    && curl -fsSL "https://github.com/omsubsys/x11-bridge/archive/$BRIDGE_REV.tar.gz" | tar -xz --strip-components 1 -C /tmp/bridge \
+    && cd /tmp/bridge/blood/agent \
+    && if [ "$BLOOD_USE_QEMU" = 1 ]; then qemu-x86_64 -cpu max /opt/blood/blood build agent.main -o /opt/x11-bridge-agent; \
+        else blood build agent.main -o /opt/x11-bridge-agent; fi \
+    && rm -rf /tmp/bridge
+COPY *.blood ./
 RUN blood_run() { \
         if [ "$BLOOD_USE_QEMU" = 1 ]; then qemu-x86_64 -cpu max /opt/blood/blood "$@"; \
         else blood "$@"; fi; \
@@ -37,4 +45,5 @@ RUN blood_run() { \
     && ! grep -q 'INTERP' /tmp/program-headers \
     && readelf -dW /usr/local/bin/omsubsys-server-blood > /tmp/dynamic-section \
     && ! grep -q 'NEEDED' /tmp/dynamic-section
-CMD ["timeout", "45s", "python3", "tests/guest-ssh.py"]
+COPY tests/bridge-gate.py tests/guest-ssh.py ./tests/
+CMD ["timeout", "120s", "python3", "tests/guest-ssh.py"]
