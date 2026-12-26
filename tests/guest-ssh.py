@@ -412,6 +412,10 @@ def hold_shift(process):
     settle(lambda: keys_down(TWO) == 1, "Shift was not pressed")
 
 
+def cpu_seconds(pid):
+    return int(Path(f"/proc/{pid}/schedstat").read_text().split()[0]) / 1e9
+
+
 def lost_viewers():
     def launch(app):
         with relay(TWO) as process:
@@ -448,10 +452,14 @@ def lost_viewers():
     with ours, ours.makefile("rwb", buffering=0) as stream:
         viewer = SimpleNamespace(stdin=stream, stdout=stream)
         hold_shift(viewer)
+        server, = subprocess.check_output(["pgrep", "-u", TWO.name, "-f", "server-v. stream"], text=True).split()
+        before = cpu_seconds(server)
         for _ in range(4):
             time.sleep(0.4)
             assert process.poll() is None, "a slow viewer lost its stream"
             assert read_packet(viewer)[0] in (2, 4)
+        used = cpu_seconds(server) - before
+        assert used < 0.4, f"the server used {used:.2f} s of CPU time while it waited for the viewer"
         ours.shutdown(socket.SHUT_WR)
         while stream.read(65536):
             pass
