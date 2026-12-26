@@ -50,8 +50,8 @@ priv fn start(path: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Proc
     }) catch { std.sys.IoError { .. } => fail .Failed }
 }
 
-/// End the agent and leave the app it started running. `IoChild.abort` would
-/// kill that app too.
+/// End the agent and leave the app it started running. `IoChild.abort` kills
+/// all descendants, which can include that app.
 priv fn hang_up(move child: std.sys.IoChild) needs { std.sys.Process } {
     std.sys.IoChild.close_stdin(mut child)
     let exited = std.sys.IoChild.wait_within(mut child, HANGUP_NS) catch { std.sys.IoError { .. } => .None }

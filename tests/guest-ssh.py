@@ -30,7 +30,8 @@ class User:
         self.socket = self.state / "control.sock"
 
     def run(self, *args, **options):
-        return subprocess.run(["runuser", "-u", self.name, "--", *map(str, args)], check=True, timeout=10, **options)
+        options = {"check": True, "timeout": 10, **options}
+        return subprocess.run(["runuser", "-u", self.name, "--", *map(str, args)], **options)
 
     def spawn(self, *args, **options):
         env = ["env", f"DISPLAY={self.display}", f"XAUTHORITY={self.authority}"]
@@ -204,11 +205,66 @@ def framing():
     assert status == 0 and [code(a) if "error" in a else "ok" for a in answers] == \
         ["bad_request", "ok", "bad_request", "bad_request"], answers
     assert code(one_shot(text)[1][0]) == "bad_request", "an unterminated request was accepted"
+    broken = b'{"op":"hello","version":1,"x":"\xff"}\n{"op":"hello","version":\n{"op":"hello"\n' + text.encode() + b"\n"
+    result = subprocess.run(connect(ONE), input=broken, capture_output=True, timeout=30, check=True)
+    answers = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [code(a) for a in answers[:3]] == ["bad_request"] * 3 and "ok" in answers[3] and len(answers) == 4, answers
     print("requests are framed and limited")
+
+
+def commands():
+    server = ONE.home / "bin/server-v1"
+
+    def status(*args):
+        result = subprocess.run(ssh(ONE, server, *args), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        return result.returncode, result.stdout, result.stderr
+    assert status("--version") == (0, "omsubsys-server-blood 0.1.0\n", "")
+    code, usage, _ = status("--help")
+    assert code == 0 and usage.startswith("Usage: ") and status() == (0, usage, "")
+    for args in (["unknown"], ["connect", "x"], ["stream"], ["stream", "a", "--other"], ["stream", "a", "--input", "b"],
+                 ["stream", "a" * 65]):
+        assert status(*args) == (2, "", usage), args
+    code, output, error = status("stream", "a")
+    assert (code, output) == (1, "") and "not running" in error, error
+    print("commands report usage errors and failures")
+
+
+RUDE_CLIENT = """
+import socket, sys, time
+def connect():
+    s = socket.socket(socket.AF_UNIX); s.settimeout(10); s.connect(sys.argv[1])
+    s.sendall(b'{"op":"hello","version":1}\\n')
+    return s
+# More than all slots, so a lost one would be noticed.
+for _ in range(40):
+    s = connect(); s.sendall(b'{"op":"snapshot"}\\n' * 50); s.close(); time.sleep(0.02)
+s = connect(); s.setblocking(False); sent = 0; end = time.monotonic() + 7
+while time.monotonic() < end:
+    try: sent += s.send(b'{"op":"x"}\\n' * 100)
+    except BlockingIOError: time.sleep(0.05)
+    except (BrokenPipeError, ConnectionResetError): break
+else: sys.exit("a client that does not read kept its connection")
+print("sent", sent)
+"""
+
+
+def rude_clients():
+    with relay(TWO) as process:
+        generation = hello(process)["generation"]
+        TWO.run("python3", "-c", RUDE_CLIENT, TWO.socket, timeout=40)
+        assert windows(process) == []
+        with relay(TWO) as again:
+            assert hello(again)["generation"] == generation
+    print("clients that leave or stop reading do no harm")
 
 
 def protocol(generation):
     with relay() as process:
+        # A second daemon gives way and leaves the socket alone.
+        second = ONE.spawn(ONE.home / "bin/server-v1", "_serve")
+        assert second.wait(timeout=5) == 0
+        with relay() as other:
+            assert hello(other)["generation"] == generation
         assert code(request(process, "snapshot")) == "handshake_required"
         assert code(request(process, "hello", version=999)) == "incompatible_version"
         assert hello(process) == {"version": 1, "generation": generation, "adapter": "x11-bridge", "capabilities": ALL}
@@ -234,6 +290,11 @@ def protocol(generation):
         assert target["argv"] == [server, "stream", handle, "--input"]
         stream_window(target["argv"], (window["width"], window["height"]))
         assert stream_offer(plain["argv"]) & 1 == 0, "input was offered without being asked for"
+        copied = ONE.home / "stream"
+        # splice cannot write to a file opened for appending, so this is copied.
+        command = shlex.join(plain["argv"]) + f" >> {copied}"
+        subprocess.run([*SSH, f"{ONE.name}@127.0.0.1", command], stdin=subprocess.DEVNULL, check=True, timeout=10)
+        assert copied.read_bytes()[:8] == b"SEAM\x01\x00\x01\x00"
         for bad in (f"{generation}-999", "x"):
             failed = subprocess.run(ssh(ONE, server, "stream", bad), stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
             assert failed.returncode == 1 and failed.stdout == b"" and b"stale_handle" in failed.stderr, failed
@@ -434,15 +495,17 @@ def main():
         set_up(ONE, root)
         set_up(TWO, root)
         set_up(BARE, root, screens=2, extensions=("XTEST", "X-Resource"), wm=False)
-        with concurrent.futures.ThreadPoolExecutor(1) as other:
-            # A separate account, so this can run alongside.
-            bare = other.submit(displays)
+        with concurrent.futures.ThreadPoolExecutor(2) as others:
+            # Separate accounts, so these can run alongside.
+            alongside = [others.submit(displays), others.submit(rude_clients)]
+            commands()
             generation = start_together()
             framing()
             handle = protocol(generation)
             limits(generation)
             restart(generation, handle)
-            bare.result()
+            for check in alongside:
+                check.result()
     print("Blood guest server checks passed")
 
 
