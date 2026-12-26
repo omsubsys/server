@@ -1,7 +1,7 @@
 FROM debian:bookworm-slim
 
 # The Blood bridge the server is tested with.
-ARG BRIDGE_REV=6229fa988dc863e9382152a9c159dced6c82fef0
+ARG BRIDGE_REV=3e7ce776d6a810dc1f17b3c541b2441172f4641f
 RUN apt-get update && apt-get install -y --no-install-recommends \
     binutils ca-certificates clang-16 curl gcc \
     dbus libglib2.0-bin openbox openssh-client openssh-server python3 xauth xfonts-base xterm xvfb \

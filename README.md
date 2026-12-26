@@ -26,6 +26,7 @@ Supply a local display such as `:0` or `:0.0`. The server signs in with the disp
 - The daemon exits after 300 seconds without a control connection. Set `LAUNCHPAD_IDLE_SECONDS` to 1 through 3600 before it starts to change that. Streams do not count as control connections.
 - Idle exit, `SIGTERM` and `SIGINT` remove the socket. After a crash, the next start replaces it. Apps and open streams outlive the daemon.
 - To upgrade, install the new binary at a new path, close control connections, and wait for the old daemon to exit. Keep the old binary until then: its daemon returns stream commands that use it.
+- When a viewer disconnects, held keys and buttons are released. If the X server is frozen at that moment, they can stay down.
 - The Unix account and its X11 authorization are the trust boundary.
 
 ## Control protocol v1
