@@ -2,6 +2,7 @@ namespace guest_control.control
 
 priv const MAX_REQUEST: u64 = 8192
 priv const MAX_APP: u64 = 4096
+priv const MAX_DEPTH: u64 = 128
 /// A client that does not read its answers loses its connection after this long.
 priv const SEND_SECONDS: i64 = 5
 
@@ -139,9 +140,49 @@ priv fn bridge_fault(failure: guest_control.bridge.Failure) -> Fault {
     }
 }
 
-priv fn parse_request(line: [u8]) -> Option<Request> fails { std.json.Bad, std.Malformed } {
-    std.bytes.validate_utf8(line)?
-    // next_doc checks the whole value before looking up individual fields.
+/// Whether every number fits a 64-bit float.
+priv fn finite(node: std.json.DocNode) -> bool {
+    match node.kind() {
+        .Number => {
+            let value = std.num.parse_f64_bytes(node.raw_bytes()) catch { std.Malformed { .. } => return false }
+            std.f64.is_finite(value)
+        }
+        .Array => {
+            let items = node.elems()
+            while items.next(node) is .Some(item) {
+                if !finite(item) { return false }
+            }
+            true
+        }
+        .Object => {
+            let fields = node.fields()
+            while fields.next(node) is .Some(field) {
+                if !finite(field.value) { return false }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+/// Reject what JSON readers disagree about: repeated fields, halves of
+/// surrogate pairs, and numbers out of range.
+priv fn unambiguous(line: [u8]) -> bool fails { std.json.Bad } {
+    let doc = std.json.Doc.parse_bytes_with(line, std.json.ParseOptions { max_depth: MAX_DEPTH, surrogates: .Reject })?
+    let root = doc.root()
+    if !root.is_object() || !finite(root) { return false }
+    let names: Vec<str> = []
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let name = field.key_str()
+        if names.contains(name) { return false }
+        names.push(name)
+    }
+    true
+}
+
+priv fn parse_request(line: [u8]) -> Option<Request> fails { std.json.Bad } {
+    if !unambiguous(line)? { return .None }
     let input = std.json.Cursor.new(line)
     let .Some(request) = input.next_doc()? else { return .None }
     let parsed: Request = match request.field("op")?.as_str()? {
@@ -417,9 +458,12 @@ test "requests need their fields" {
     assert (parse_request("{\"op\":\"file_transfer\"}") ?? .None) is .Some(.Unsupported)
     assert (parse_request("{\"op\":\"resolve_attach\",\"handle\":\"g-1\"}") ?? .None) is .Some(.ResolveAttach { input: false, .. })
     assert (parse_request("{\"op\":\"resolve_attach\",\"handle\":\"g-1\",\"input\":true}") ?? .None) is .Some(.ResolveAttach { input: true, .. })
+    assert (parse_request("{\"op\":\"snapshot\",\"x\":[1e9,\"\\ud83d\\ude00\"]}") ?? .None) is .Some(.Snapshot)
     for bad in [
         "{\"op\":\"snapshot\"} {}", "{\"op\":\"launch\"}", "{\"op\":\"close\",\"handle\":7}"
         "{\"op\":\"resolve_attach\",\"handle\":\"g-1\",\"input\":null}", "{\"op\":\"hello\",\"version\":4294967296}", "[]", ""
+        "{\"op\":\"snapshot\",\"op\":\"list_apps\"}", "{\"op\":\"snapshot\",\"\\u006fp\":\"list_apps\"}"
+        "{\"op\":\"snapshot\",\"x\":\"\\ud800\"}", "{\"op\":\"snapshot\",\"x\":[{\"y\":1e999999}]}", "[\"snapshot\"]"
     ] {
         assert (parse_request(bad) ?? .None).is_none()
     }

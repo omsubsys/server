@@ -12,6 +12,10 @@ priv fn usage_error() -> u8 needs { std.sys.Stdio } {
 priv fn run(args: Vec<str>) -> u8
     needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, guest_control.daemon.Pipes }
     fails { guest_control.daemon.Stopped, std.sys.IoError, std.os.Errno } {
+    // Invalid UTF-8 arrives as U+FFFD, which no argument uses.
+    for arg in args {
+        if arg.contains("\u{fffd}") { return usage_error() }
+    }
     let command = if args.is_empty() { "--help" } else { args[0] }
     if command == "stream" {
         let input = args.len() == 3 && args[2] == "--input"

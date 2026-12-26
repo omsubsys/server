@@ -92,7 +92,8 @@ priv fn parse_apps(text: str) -> Option<Vec<App>> {
 pub fn list(path: str) -> Vec<App> needs { std.sys.Process, std.sys.Clock } fails { Failure } {
     let deadline = std.sys.Clock.now() + LIST_NS
     let child = start(path, ["--desktop", "list"])?
-    errdefer { hang_up(move child) }
+    // Listing starts no app, so the agent needs no time to finish.
+    errdefer { std.sys.IoChild.abort(move child) }
     let output = read(mut child, deadline, MAX_LIST, false)?
     let now = std.sys.Clock.now()
     let left = if now < deadline { deadline - now } else { 0 }

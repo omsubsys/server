@@ -8,10 +8,12 @@ import selectors
 import shlex
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import tempfile
 import time
+from types import SimpleNamespace
 
 
 SERVER = "/usr/local/bin/omsubsys-server-blood"
@@ -37,6 +39,12 @@ class User:
         env = ["env", f"DISPLAY={self.display}", f"XAUTHORITY={self.authority}"]
         return subprocess.Popen(["runuser", "-u", self.name, "--", *env, *map(str, args)], **options)
 
+    def start_display(self, *options):
+        server = self.spawn("Xvfb", self.display, "-nolisten", "tcp", "-auth", self.authority, *options,
+                            stderr=subprocess.DEVNULL)
+        settle(Path(f"/tmp/.X11-unix/X{self.display[1:]}").is_socket, "Xvfb did not start")
+        return server
+
 
 ONE, TWO, BARE = User("guest", 99), User("guesttwo", 98), User("guestbare", 97)
 
@@ -54,6 +62,7 @@ def settle(check, message, seconds=8):
 def set_up(user, root, screens=1, extensions=(), wm=True):
     subprocess.run(["useradd", "-m", "-s", "/bin/sh", user.name], check=True)
     subprocess.run(["usermod", "-p", "*", user.name], check=True)
+    user.uid = user.home.stat().st_uid
     for path in (".ssh", ".local/bin", ".local/share/applications", "bin"):
         user.run("mkdir", "-p", "-m", "0700", user.home / path)
 
@@ -75,16 +84,19 @@ def set_up(user, root, screens=1, extensions=(), wm=True):
     install(entry, ".local/share/applications/fixture.desktop", "0644")
     entry.write_text("[Desktop Entry]\nType=Application\nName=Broken\nExec=/bin/false\n")
     install(entry, ".local/share/applications/broken.desktop", "0644")
+    entry.write_text("[Desktop Entry]\nType=Application\nName=Busy\nStartupWMClass=Busy\nExec=/usr/bin/xterm -class Busy "
+                     "-title Busy -e /bin/sh -c \"while :; do date +%%N; sleep 0.02; done\"\n")
+    install(entry, ".local/share/applications/busy.desktop", "0644")
     user.run("touch", user.authority)
     cookie = subprocess.check_output(["mcookie"], text=True).strip()
     user.run("xauth", "-f", user.authority, "add", user.display, "MIT-MAGIC-COOKIE-1", cookie)
-    args = ["Xvfb", user.display, "-nolisten", "tcp", "-auth", user.authority]
+    args = []
     for screen in range(screens):
         args += ["-screen", screen, "800x600x24"]
     for extension in extensions:
         args += ["-extension", extension]
-    user.spawn(*args, stderr=subprocess.DEVNULL)
-    settle(Path(f"/tmp/.X11-unix/X{user.display[1:]}").is_socket, "Xvfb did not start")
+    user.xvfb = lambda: user.start_display(*args)
+    user.server = user.xvfb()
     if wm:
         user.spawn("openbox", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -205,10 +217,12 @@ def framing():
     assert status == 0 and [code(a) if "error" in a else "ok" for a in answers] == \
         ["bad_request", "ok", "bad_request", "bad_request"], answers
     assert code(one_shot(text)[1][0]) == "bad_request", "an unterminated request was accepted"
-    broken = b'{"op":"hello","version":1,"x":"\xff"}\n{"op":"hello","version":\n{"op":"hello"\n' + text.encode() + b"\n"
+    ambiguous = (b'{"op":"hello","op":"hello","version":1}\n{"op":"hello","version":1,"x":"\\ud800"}\n'
+                 b'{"op":"hello","version":1,"x":1e999999}\n')
+    broken = ambiguous + b'{"op":"hello","version":1,"x":"\xff"}\n{"op":"hello","version":\n{"op":"hello"\n' + text.encode() + b"\n"
     result = subprocess.run(connect(ONE), input=broken, capture_output=True, timeout=30, check=True)
     answers = [json.loads(line) for line in result.stdout.splitlines()]
-    assert [code(a) for a in answers[:3]] == ["bad_request"] * 3 and "ok" in answers[3] and len(answers) == 4, answers
+    assert [code(a) for a in answers[:6]] == ["bad_request"] * 6 and "ok" in answers[6] and len(answers) == 7, answers
     print("requests are framed and limited")
 
 
@@ -221,6 +235,9 @@ def commands():
     assert status("--version") == (0, "omsubsys-server-blood 0.1.0\n", "")
     code, usage, _ = status("--help")
     assert code == 0 and usage.startswith("Usage: ") and status() == (0, usage, "")
+    latin = subprocess.run([*SSH, f"{ONE.name}@127.0.0.1", f"{server} stream $(printf '\\377')"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    assert (latin.returncode, latin.stdout, latin.stderr) == (2, "", usage), latin
     for args in (["unknown"], ["connect", "x"], ["stream"], ["stream", "a", "--other"], ["stream", "a", "--input", "b"],
                  ["stream", "a" * 65]):
         assert status(*args) == (2, "", usage), args
@@ -246,6 +263,11 @@ while time.monotonic() < end:
 else: sys.exit("a client that does not read kept its connection")
 print("sent", sent)
 """
+
+
+def viewers():
+    rude_clients()
+    lost_viewers()
 
 
 def rude_clients():
@@ -358,6 +380,106 @@ def stream_window(argv, size):
         assert process.wait(timeout=5) == 0
 
 
+KEYS_DOWN = """
+import ctypes as c
+x = c.CDLL("libX11.so.6"); x.XOpenDisplay.restype = c.c_void_p
+keys = (c.c_char * 32)(); x.XQueryKeymap(c.c_void_p(x.XOpenDisplay(None)), keys)
+print(sum(bin(byte).count("1") for byte in keys.raw))
+"""
+
+
+def keys_down(user):
+    child = user.spawn("python3", "-c", KEYS_DOWN, stdout=subprocess.PIPE, text=True)
+    return int(child.communicate(timeout=5)[0])
+
+
+def direct(user, argv):
+    return ["runuser", "-u", user.name, "--", "env", f"HOME={user.home}", *argv]
+
+
+def hold_shift(process):
+    """Attach as a viewer and press Shift. Returns the stream's generation and window."""
+    kind, generation, _, _ = read_packet(process)
+    assert kind == 1
+
+    def send(kind, window, payload):
+        process.stdin.write(struct.pack(HEADER, b"SEAM", 1, kind, len(payload), 0, generation, window) + payload)
+
+    send(1, 0, struct.pack("<I", 3))
+    kind, _, window, _ = read_packet(process)
+    assert kind == 2 and read_packet(process)[0] == 4
+    send(5, window, b"\x02\x01" + struct.pack("<I", 0xffe1))
+    settle(lambda: keys_down(TWO) == 1, "Shift was not pressed")
+
+
+def lost_viewers():
+    def launch(app):
+        with relay(TWO) as process:
+            hello(process)
+            handle = success(process, "launch", app=f"{app}.desktop")["handle"]
+            return success(process, "resolve_attach", handle=handle, input=True)["argv"]
+
+    # Standard output breaks and standard input stays open. The fixture's
+    # window does not change, so the bridge has nothing to write there.
+    for app in ("fixture", "busy"):
+        # The bridge takes two entries that run the same program for one app.
+        subprocess.run(["pkill", "-u", TWO.name, "-x", "xterm"])
+        argv = launch(app)
+        with subprocess.Popen(direct(TWO, argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, bufsize=0) as process:
+            hold_shift(process)
+            process.stdout.close()
+            settle(lambda: keys_down(TWO) == 0, f"Shift stayed down in {app}", 3)
+            assert process.wait(timeout=3) == 1
+    for turn in range(6):
+        with subprocess.Popen(ssh(TWO, *argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as process:
+            hold_shift(process)
+            time.sleep(turn * 0.03)
+            process.kill()
+        settle(lambda: keys_down(TWO) == 0, "Shift stayed down after the SSH client died", 4)
+    print("held keys are released when the viewer is lost")
+
+    # As under sshd, one socket is standard input and output. Let it fill up.
+    ours, theirs = socket.socketpair()
+    ours.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    theirs.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    process = subprocess.Popen(direct(TWO, argv), stdin=theirs, stdout=theirs)
+    theirs.close()
+    with ours, ours.makefile("rwb", buffering=0) as stream:
+        viewer = SimpleNamespace(stdin=stream, stdout=stream)
+        hold_shift(viewer)
+        for _ in range(4):
+            time.sleep(0.4)
+            assert process.poll() is None, "a slow viewer lost its stream"
+            assert read_packet(viewer)[0] in (2, 4)
+        ours.shutdown(socket.SHUT_WR)
+        while stream.read(65536):
+            pass
+    assert process.wait(timeout=5) == 0
+    assert keys_down(TWO) == 0
+    print("slow viewers keep their stream")
+
+
+def many_streams(generation, handle):
+    """Streams use none of the 16 control connections and do not keep the daemon."""
+    argv = [str(ONE.home / "bin/server-v1"), "stream", handle]
+    streams = [subprocess.Popen(ssh(ONE, *argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) for _ in range(16)]
+    try:
+        for process in streams:
+            assert read_packet(process)[0] == 1
+        with relay() as process:
+            assert hello(process)["generation"] == generation
+        wait_for_exit(ONE)
+        assert all(process.poll() is None for process in streams), "a stream ended with the daemon"
+    finally:
+        for process in streams:
+            process.stdin.close()
+        for process in streams:
+            assert process.wait(timeout=5) == 0
+            process.stdout.close()
+    print("16 streams leave the control connections free")
+
+
 def limits(generation):
     text = json.dumps(HELLO).encode() + b"\n"
     held = [subprocess.Popen(connect(ONE), stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) for _ in range(16)]
@@ -431,6 +553,60 @@ def close_during_attach(control, handle, argv):
             pending.kill()
 
 
+# Shows a window, and replaces it with a new one under the same ID on request.
+RECYCLED_WINDOW = """
+import ctypes as c, sys
+x = c.CDLL("libxcb.so.1"); x.xcb_connect.restype = x.xcb_get_setup.restype = c.c_void_p
+class Screens(c.Structure): _fields_ = [("data", c.POINTER(c.c_uint32)), ("rem", c.c_int), ("index", c.c_int)]
+x.xcb_setup_roots_iterator.restype = Screens; x.xcb_setup_roots_iterator.argtypes = [c.c_void_p]
+d = c.c_void_p(x.xcb_connect(None, None)); root = x.xcb_setup_roots_iterator(x.xcb_get_setup(d)).data[0]
+w = x.xcb_generate_id(d)
+def show():
+    x.xcb_create_window(d, 0, w, root, 5, 5, 130, 70, 0, 1, 0, 0, None); x.xcb_map_window(d, w); x.xcb_flush(d)
+    x.xcb_get_input_focus_reply(d, x.xcb_get_input_focus(d), None)
+    print(w, flush=True)
+show()
+for _ in sys.stdin:
+    x.xcb_destroy_window(d, w); show()
+"""
+
+
+def recycled_ids(process):
+    """A window ID in use again does not bring back an old handle."""
+    def show():
+        client = BARE.spawn("python3", "-c", RECYCLED_WINDOW, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        return client, client.stdout.readline()
+
+    client, first = show()
+    old, = windows(process)
+    client.stdin.write("\n")
+    client.stdin.flush()
+    assert client.stdout.readline() == first
+    assert code(request(process, "close", handle=old["handle"])) == "stale_handle"
+    new, = windows(process)
+    assert new["handle"] != old["handle"]
+    # The display restarts, and the same client gets the same ID again.
+    subprocess.run(["pkill", "-u", BARE.name, "-x", "Xvfb"], check=True)
+    client.stdin.close()
+    client.wait(timeout=5)
+    BARE.server.wait(timeout=5)
+    assert code(request(process, "snapshot")) == "display_unavailable"
+    settle(lambda: not Path(f"/tmp/.X11-unix/X{BARE.display[1:]}").exists(), "Xvfb left its socket")
+    BARE.server = BARE.xvfb()
+    # IDs depend on the order of clients, and the daemon was the first.
+    first_client = BARE.spawn("python3", "-c", "import ctypes as c; x = c.CDLL('libX11.so.6'); x.XOpenDisplay(None); print(flush=True); input()",
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    first_client.stdout.readline()
+    client, again = show()
+    assert again == first, "the window has another ID, so this checks nothing"
+    last, = windows(process)
+    assert last["handle"] not in (old["handle"], new["handle"])
+    for child in (client, first_client):
+        child.stdin.close()
+        child.wait(timeout=5)
+    print("handles do not outlive their window or display")
+
+
 def displays():
     # This account's display has no input or resource extensions and no window manager.
     with relay(BARE) as process:
@@ -447,6 +623,7 @@ def displays():
             subprocess.run(["pkill", "-u", BARE.name, "-f", "XCreateSimpleWindow"], check=True)
             client.wait(timeout=5)
         settle(lambda: not windows(process), "the raw window did not go")
+        recycled_ids(process)
     wait_for_exit(BARE)
     (BARE.home / ".local/bin/x11-bridge-agent").unlink()
     text = json.dumps(HELLO) + "\n"
@@ -470,6 +647,22 @@ def displays():
         assert status == 1 and answers == [] and "did not start" in error, (status, answers, error)
     status, answers, error = one_shot(text, BARE, DISPLAY="")
     assert status == 1 and "set DISPLAY" in error, error
+    assert (BARE.state / "server.lock").stat().st_mode & 0o777 == 0o600
+    BARE.run("mkfifo", BARE.socket)
+    status, answers, error = one_shot(text, BARE)
+    assert status == 1 and answers == [] and BARE.socket.is_fifo(), (status, answers, error)
+    BARE.socket.unlink()
+    slow = BARE.home / ".local/bin/x11-bridge-agent"
+    slow.write_text("#!/bin/sh\nexec sleep 60\n")
+    slow.chmod(0o755)
+    began = time.monotonic()
+    _, answers, _ = one_shot(text + '{"op":"list_apps"}\n', BARE)
+    assert code(answers[1]) == "bridge_timeout" and time.monotonic() - began < 6.5, answers
+    wait_for_exit(BARE)
+    os.chown(BARE.state, TWO.uid, -1)
+    status, answers, error = one_shot(text, BARE)
+    assert status == 1 and "must be owned by" in error, error
+    os.chown(BARE.state, BARE.uid, -1)
     BARE.state.chmod(0o755)
     status, answers, error = one_shot(text, BARE)
     assert status == 1 and "mode 0700" in error, error
@@ -497,12 +690,13 @@ def main():
         set_up(BARE, root, screens=2, extensions=("XTEST", "X-Resource"), wm=False)
         with concurrent.futures.ThreadPoolExecutor(2) as others:
             # Separate accounts, so these can run alongside.
-            alongside = [others.submit(displays), others.submit(rude_clients)]
+            alongside = [others.submit(displays), others.submit(viewers)]
             commands()
             generation = start_together()
             framing()
             handle = protocol(generation)
             limits(generation)
+            many_streams(generation, handle)
             restart(generation, handle)
             for check in alongside:
                 check.result()

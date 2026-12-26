@@ -11,7 +11,10 @@ priv const ANSWER_NS: u64 = 30000000000
 priv const DESKTOP_NS: u64 = 5000000000
 priv const LISTENER: u64 = 0
 priv const SIGNALS: u64 = 1
+priv const RELEASE_NS: u64 = 2000000000
 priv const SIGKILL: i32 = 9
+priv const TYPE_BITS: u32 = 0xf000
+priv const SOCKET_TYPE: u32 = 0xc000
 priv const HELLO_BYTES: u64 = 36
 priv const SPLICE_BYTES: u64 = 1048576
 priv const DESKTOP_VARIABLES: [str; 9] = [
@@ -290,7 +293,9 @@ priv fn accept_all(listener: std.os.Fd, signals: std.sys.SignalWatcher, idle_ns:
 /// Run the account's daemon. Returns at once when another one is running.
 pub fn serve() needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { Stopped, std.sys.IoError, std.os.Errno } {
     let directory = state_directory()?
-    let lock = std.sys.Fs.open(std.path.join(directory, "server.lock"), .ReadWriteCreate)?
+    let lock = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(std.path.join(directory, "server.lock")), .ReadWriteCreate, 0x180 // 0600
+    )?
     defer { std.sys.Fs.close_quiet(move lock) }
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
         std.sys.IoError { kind, path } => {
@@ -308,8 +313,11 @@ pub fn serve() needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { Stop
     defer { guest_control.control.close(std.sync.Mutex.into_inner(move service)) }
 
     let path = std.path.join(directory, "control.sock")
-    if std.sys.Fs.exists(path)? {
-        if !(std.sys.Fs.lstat(path)?.kind is .Other) { fail stop("control.sock is not a socket") }
+    let old: Option<std.sys.CStat> = try { .Some(std.os.lstat(path)?) } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { .None } else { fail std.os.Errno { code } }
+    }
+    if old is .Some(stat) {
+        if std.sys.stat_mode(stat).to_u32() & TYPE_BITS != SOCKET_TYPE { fail stop("control.sock is not a socket") }
         std.sys.Fs.remove(path)?
     }
     let listener = std.sys.Unix.listen_with_mode(path, 32, 0x180)? // 0600
@@ -387,14 +395,46 @@ priv fn read_hello(output: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Poll, s
     hello
 }
 
+/// Wait until the bridge has output. Fails when the viewer is gone, which a
+/// window that does not change would otherwise hide.
+priv fn wait_output(output: i32) needs { std.os.Libc } fails { Stopped, std.os.Errno } {
+    loop {
+        let fds = std.os.poll_batch(output, std.os.POLLIN)
+        // Errors are always reported.
+        fds.items[1] = std.os.PollFd { fd: 1, events: 0, revents: 0 }
+        let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), -1) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.os.Errno { code }
+            }
+        }
+        if fds.items[1].revents & (std.os.POLLERR | std.os.POLLHUP) != 0 { fail stop("the viewer closed the stream") }
+        if fds.items[0].revents != 0 { return }
+    }
+}
+
+priv fn wait_viewer() needs { std.os.Libc } fails { std.os.Errno } {
+    let fds = std.os.poll_batch(1, std.os.POLLOUT)
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), -1) catch {
+        std.os.Errno { code } => if code == std.os.EINTR { 0i32 } else { fail std.os.Errno { code } }
+    }
+}
+
 /// Copy the bridge's output to standard output. Between pipes and sockets the
 /// frames never enter this process.
-priv fn forward(output: std.os.Fd) needs { std.sys.Stdio, std.os.Libc, Pipes } fails { std.sys.IoError, std.os.Errno } {
+priv fn forward(output: std.os.Fd) needs { std.sys.Stdio, std.os.Libc, Pipes } fails { Stopped, std.sys.IoError, std.os.Errno } {
     let from = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(output))
     loop {
+        wait_output(from)?
         let moved = Pipes.splice(from, 0, 1, 0, SPLICE_BYTES, 0) catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN {
+                    // sshd passes one socket as standard input and output, and
+                    // the bridge makes its standard input non-blocking.
+                    wait_viewer()?
+                    continue
+                }
                 if code == std.os.EINVAL || code == std.os.ENOSYS { break }
                 fail std.os.Errno { code }
             }
@@ -408,32 +448,30 @@ priv fn forward(output: std.os.Fd) needs { std.sys.Stdio, std.os.Libc, Pipes } f
     }
 }
 
-priv fn carry(output: std.os.Fd, socket: std.os.Fd, request: str, answer: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc, Pipes } fails { Stopped, std.sys.IoError, std.os.Errno } {
+/// Pass on the bridge's Hello once the window is known to be the right one.
+/// Closes the control connection: a stream must not hold one of the daemon's.
+priv fn begin(output: std.os.Fd, move socket: std.os.Fd, request: str, answer: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Stopped, std.sys.IoError, std.os.Errno } {
+    defer { std.sys.Net.close_quiet(move socket) }
     let hello = read_hello(output)?
     // The window may have gone, and its ID may have been reused, before the
     // bridge began to watch it. From here on the bridge notices by itself.
     if ask(socket, request)? != answer { fail stop("stream target changed during attach") }
     std.sys.Stdio.write_out(hello.view_of())?
-    forward(output)?
 }
 
-/// Stream a window through the bridge, once its handle is known to be good.
-pub fn stream(handle: str, input: bool) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Pipes } fails { Stopped, std.sys.IoError, std.os.Errno } {
-    std.sys.Process.ignore_sigpipe()
-    // Without a daemon, no handle can be good.
-    let .Some(socket) = attempt(std.path.join(state_directory()?, "control.sock"))? else { fail stop("guest server is not running") }
-    defer { std.sys.Net.close_quiet(move socket) }
-    let _ = ask(socket, std.json.encode(HelloRequest { op: "hello", version: 1 }))?
-    let request = std.json.encode(StreamRequest { op: "_stream", handle: handle.clone(), input })
-    let answer = ask(socket, request)?
-    let target = (std.json.decode<TargetAnswer>(answer) catch { std.json.Bad { .. } => fail stop("invalid guest server answer") }).ok
-    if target.argv.is_empty() { fail stop("missing bridge executable") }
+priv linear struct Bridge {
+    child: std.sys.IoChild
+    output: std.os.Fd
+}
 
+priv fn start_bridge(target: guest_control.control.Target) -> Bridge
+    needs { std.sys.Env, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Stopped, std.sys.IoError, std.os.Errno } {
+    if target.argv.is_empty() { fail stop("missing bridge executable") }
     let ends = std.sys.PipePair { read: -1, write: -1 }
     let _ = std.sys.ProcSys.pipe2(mut ends, std.os.O_CLOEXEC)?
     let output = std.os.from_raw(ends.read)
-    defer { std.os.close_quiet(move output) }
+    errdefer { std.os.close_quiet(move output) }
     let writing = std.os.from_raw(ends.write)
     let command = std.sys.command(target.argv[0])
     command.args = target.argv.slice(1, target.argv.len())
@@ -451,15 +489,60 @@ pub fn stream(handle: str, input: bool) needs { std.sys.Host, std.os.Libc, std.s
         reset_sigpipe: true
     })
     std.os.close_quiet(move writing)
-    let bridge = (move started)?
-    carry(output, socket, request, answer) catch {
+    Bridge { child: (move started)?, output }
+}
+
+/// End the bridge early. It releases held keys and buttons on SIGTERM, so it is
+/// only killed if that takes too long.
+priv fn end_bridge(move bridge: Bridge) needs { std.sys.Process, std.os.Libc } {
+    let Bridge { child, output } = move bridge
+    std.os.close_quiet(move output)
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    std.sys.Process.kill(pid, std.os.SIGTERM) ?? ()
+    let exited = std.sys.IoChild.wait_within(mut child, RELEASE_NS) ?? .None
+    if exited.is_none() { std.sys.Process.kill(pid, SIGKILL) ?? () }
+    let _ = std.sys.IoChild.wait(move child) ?? .Unknown
+}
+
+/// Ask the daemon how to stream the window. Answers its reply as well.
+priv fn resolve(socket: std.os.Fd, request: str) -> (str, guest_control.control.Target)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped, std.sys.IoError } {
+    let _ = ask(socket, std.json.encode(HelloRequest { op: "hello", version: 1 }))?
+    let answer = ask(socket, request)?
+    let target = std.json.decode<TargetAnswer>(answer) catch { std.json.Bad { .. } => fail stop("invalid guest server answer") }
+    (answer, target.ok)
+}
+
+/// Stream a window through the bridge, once its handle is known to be good.
+pub fn stream(handle: str, input: bool) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Pipes } fails { Stopped, std.sys.IoError, std.os.Errno } {
+    std.sys.Process.ignore_sigpipe()
+    // Without a daemon, no handle can be good.
+    let .Some(socket) = attempt(std.path.join(state_directory()?, "control.sock"))? else { fail stop("guest server is not running") }
+    let request = std.json.encode(StreamRequest { op: "_stream", handle: handle.clone(), input })
+    let (answer, target) = resolve(socket, request) catch {
         error => {
-            std.sys.Process.kill(std.sys.IoChild.pid(bridge).to_u64(), SIGKILL) ?? ()
-            let _ = std.sys.IoChild.wait(move bridge) ?? .Unknown
+            std.sys.Net.close_quiet(move socket)
             fail error
         }
     }
-    if !(std.sys.IoChild.wait(move bridge)? is .Code { code: 0 }) { fail stop("x11-bridge stream failed") }
+    let bridge = start_bridge(target) catch {
+        error => {
+            std.sys.Net.close_quiet(move socket)
+            fail error
+        }
+    }
+    try {
+        begin(bridge.output, move socket, request, answer)?
+        forward(bridge.output)?
+    } catch {
+        error => {
+            end_bridge(move bridge)
+            fail error
+        }
+    }
+    let Bridge { child, output } = move bridge
+    std.os.close_quiet(move output)
+    if !(std.sys.IoChild.wait(move child)? is .Code { code: 0 }) { fail stop("x11-bridge stream failed") }
 }
 
 test "the desktop environment needs a display" {
