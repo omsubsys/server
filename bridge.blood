@@ -106,18 +106,18 @@ pub fn list(path: str) -> Vec<App> needs { std.sys.Process, std.sys.Clock } fail
     apps
 }
 
-priv fn parse_window(line: str) -> Option<u32> {
+priv fn parse_window(line: str) -> Option<std.NonZeroU32> {
     if !line.ends_with("\n") { return .None }
     let id = std.num.parse_u64(line[0..line.len() - 1].clone()) catch {
         std.Malformed { .. } => return .None
         std.Overflow { .. } => return .None
     }
-    if id == 0 || id > 4294967295 { return .None }
-    .Some(id.to_u32())
+    if id > 4294967295 { return .None }
+    std.NonZeroU32.check(id.to_u32())
 }
 
 /// Open an app, or find its running window. Answers the first visible window.
-pub fn open(path: str, app: str) -> u32
+pub fn open(path: str, app: str) -> std.NonZeroU32
     needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { Failure } {
     let random = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail .Failed }
     let deadline = std.sys.Clock.now() + OPEN_NS
